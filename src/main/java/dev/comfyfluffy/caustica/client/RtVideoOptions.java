@@ -6,12 +6,18 @@ import dev.comfyfluffy.caustica.CausticaConfig.BooleanSetting;
 import dev.comfyfluffy.caustica.CausticaConfig.FloatSetting;
 import dev.comfyfluffy.caustica.CausticaConfig.IntSetting;
 import dev.comfyfluffy.caustica.CausticaConfig.StringSetting;
+import dev.comfyfluffy.caustica.mixin.OptionsSubScreenAccessor;
+import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
+import dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.OptionsList;
+import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
 import net.minecraft.network.chat.Component;
 
 /**
@@ -22,12 +28,14 @@ import net.minecraft.network.chat.Component;
  *
  * <p>Only settings the renderer re-reads per-frame are exposed here — toggles that would require a device or
  * buffer-pool rebuild (worker threads, OMM, max-entity capacities, PBR material flags) are intentionally
- * left to the {@code -Dcaustica.*} startup surface. DLSS-RR quality is the exception: the render resolution
- * is queried from NGX for the chosen quality mode on every resize (see
+ * left to the {@code -Dcaustica.*} startup surface. DLSS-RR quality and preset are the exception: the
+ * render resolution is queried from NGX for the chosen quality mode on every resize (see
  * {@code RtDlssRr.queryOptimalRenderSize}), and the RR feature itself is recreated live whenever
- * {@code quality} changes (see {@code RtDlssRr.ensureFeature}), so it is safe to expose here.
+ * {@code quality} or {@code preset} changes (see {@code RtDlssRr.ensureFeature}), so both are safe to expose here.
  */
 public final class RtVideoOptions {
+    private static OptionInstance<Integer> frameGenerationMultiOption;
+
     private RtVideoOptions() {
     }
 
@@ -40,6 +48,7 @@ public final class RtVideoOptions {
      * SDR; changing the toggle invalidates its configuration and recreates it in the selected format.
      */
     public static OptionInstance<?>[] runtimeOptions() {
+        frameGenerationMultiOption = null;
         List<OptionInstance<?>> options = new ArrayList<>(List.of(
             exposureMode(),
             manualEv(),
@@ -49,8 +58,26 @@ public final class RtVideoOptions {
             entities(),
             particles(),
             waterWaves(),
-            dlssQuality()
+            dlssQuality(),
+            dlssPreset()
         ));
+        try {
+            RtDlssFg.INSTANCE.probeAvailabilityOnce();
+        } catch (Throwable ignored) {
+            // Keep Video Settings usable if the optional NGX capability query cannot run yet.
+        }
+        if (RtDlssFg.INSTANCE.isAvailable() && RtDlssFg.INSTANCE.multiFrameCountMax() > 0) {
+            options.add(frameGeneration());
+            if (RtDlssFg.INSTANCE.multiFrameCountMax() > 1) {
+                frameGenerationMultiOption = frameGenerationMulti(RtDlssFg.INSTANCE.multiFrameCountMax());
+                options.add(frameGenerationMultiOption);
+            }
+        }
+        if (RtDeviceBringup.reflexEnabled()) {
+            options.add(reflex());
+            options.add(reflexBoost());
+            options.add(reflexFrameLimit());
+        }
         if (CausticaConfig.Rt.Hdr.swapchainPqAvailable()) {
             options.add(hdrEnabled());
             options.add(hdrUiBrightness());
@@ -58,6 +85,102 @@ public final class RtVideoOptions {
         }
         options.add(debugView());
         return options.toArray(OptionInstance<?>[]::new);
+    }
+
+    /** Grey out the multiplier control while Frame Generation is off, including after a live toggle. */
+    public static void refreshFrameGenerationControls() {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.gui.screen() instanceof VideoSettingsScreen screen) {
+            OptionsList list = ((OptionsSubScreenAccessor) screen).getList();
+            if (list != null) {
+                refreshFrameGenerationControls(list);
+            }
+        }
+    }
+
+    public static void refreshFrameGenerationControls(OptionsList list) {
+        if (frameGenerationMultiOption == null) {
+            return;
+        }
+        AbstractWidget widget = list.findOption(frameGenerationMultiOption);
+        if (widget != null) {
+            widget.active = CausticaConfig.Rt.Fg.ENABLED.value();
+        }
+    }
+
+    private static OptionInstance<Boolean> frameGeneration() {
+        BooleanSetting setting = CausticaConfig.Rt.Fg.ENABLED;
+        return OptionInstance.createBoolean(
+            "caustica.options.rt.frameGeneration",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.frameGeneration.tooltip")),
+            setting.value(),
+            enabled -> {
+                setting.set(enabled);
+                refreshFrameGenerationControls();
+            });
+    }
+
+    private static OptionInstance<Integer> frameGenerationMulti(int maxGeneratedFrames) {
+        IntSetting setting = CausticaConfig.Rt.Fg.MULTI_FRAME_COUNT;
+        int stored = setting.value();
+        int initial = stored == 0 ? 0 : Math.clamp(stored, 1, maxGeneratedFrames);
+        List<Integer> choices = new ArrayList<>(maxGeneratedFrames + 1);
+        for (int generatedFrames = 0; generatedFrames <= maxGeneratedFrames; generatedFrames++) {
+            choices.add(generatedFrames);
+        }
+        return new OptionInstance<>(
+            "caustica.options.rt.frameGenerationMulti",
+            OptionInstance.cachedConstantTooltip(
+                Component.translatable("caustica.options.rt.frameGenerationMulti.tooltip", maxGeneratedFrames)),
+            // Enum/CycleButton already renders the caption (DisplayState.NAME_AND_VALUE); return only the value.
+            (caption, generatedFrames) -> generatedFrames == 0
+                ? Component.translatable("caustica.options.rt.frameGenerationMulti.dynamic")
+                : Component.literal((generatedFrames + 1) + "x"),
+            new OptionInstance.Enum<>(choices, Codec.INT),
+            initial,
+            generatedFrames -> {
+                int previous = setting.value();
+                if (previous == generatedFrames) {
+                    return;
+                }
+                if (generatedFrames == 0) {
+                    RtDlssFg.INSTANCE.enterDynamicMode(Math.max(1, previous));
+                }
+                setting.set(generatedFrames);
+                // Dynamic mode reserves the maximum supported count up front; fixed values still need
+                // the swapchain resized to their image budget before the next frame uses it.
+                Minecraft.getInstance().invalidateSurfaceConfiguration();
+            });
+    }
+
+    private static OptionInstance<Boolean> reflex() {
+        return OptionInstance.createBoolean(
+            "caustica.options.rt.reflex",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.reflex.tooltip")),
+            CausticaConfig.Rt.Reflex.ENABLED.value(),
+            CausticaConfig.Rt.Reflex.ENABLED::set);
+    }
+
+    private static OptionInstance<Boolean> reflexBoost() {
+        return OptionInstance.createBoolean(
+            "caustica.options.rt.reflexBoost",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.reflexBoost.tooltip")),
+            CausticaConfig.Rt.Reflex.LOW_LATENCY_BOOST.value(),
+            CausticaConfig.Rt.Reflex.LOW_LATENCY_BOOST::set);
+    }
+
+    private static OptionInstance<Integer> reflexFrameLimit() {
+        IntSetting setting = CausticaConfig.Rt.Reflex.MINIMUM_INTERVAL_US;
+        int initial = Math.clamp(Math.round(setting.value() / 100.0f), 0, 1000);
+        return new OptionInstance<>(
+            "caustica.options.rt.reflexFrameLimit",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.reflexFrameLimit.tooltip")),
+            (caption, tenthsMillis) -> Options.genericValueLabel(caption, tenthsMillis == 0
+                ? Component.translatable("caustica.options.rt.reflexFrameLimit.off")
+                : Component.literal(String.format(Locale.ROOT, "%.1f ms", tenthsMillis / 10.0f))),
+            new OptionInstance.IntRange(0, 1000),
+            initial,
+            tenthsMillis -> setting.set(tenthsMillis * 100));
     }
 
     private static OptionInstance<String> exposureMode() {
@@ -148,6 +271,20 @@ public final class RtVideoOptions {
             new OptionInstance.IntRange(0, steps.size() - 1),
             initialPosition,
             position -> setting.set(steps.get(position)));
+    }
+
+    private static OptionInstance<Integer> dlssPreset() {
+        IntSetting setting = CausticaConfig.Rt.DlssRr.PRESET;
+        List<Integer> steps = CausticaConfig.Rt.DlssRr.PRESET_STEPS;
+        int initialPreset = steps.contains(setting.value()) ? setting.value() : 0;
+        return new OptionInstance<>(
+            "caustica.options.rt.dlssPreset",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.dlssPreset.tooltip")),
+            // Enum/CycleButton already renders the caption (DisplayState.NAME_AND_VALUE); return only the value.
+            (caption, preset) -> Component.translatable("caustica.options.rt.dlssPreset." + preset),
+            new OptionInstance.Enum<>(steps, Codec.INT),
+            initialPreset,
+            setting::set);
     }
 
     private static OptionInstance<Boolean> hdrEnabled() {

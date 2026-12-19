@@ -654,7 +654,11 @@ public final class CausticaConfig {
 
         public static final class DlssRr {
             public static final BooleanSetting ENABLED = bool("caustica.rt.dlssRr", "dlss-rr.enabled", true);
-            public static final IntSetting PRESET = intValue("caustica.rt.dlssRr.preset", "dlss-rr.preset", 0);
+            // NVSDK_NGX_RayReconstruction_Hint_Render_Preset: Default, D, E and F are the usable presets
+            // in DLSS SDK 310.x; the SDK documents the remaining values as removed or reverting to default.
+            public static final List<Integer> PRESET_STEPS = List.of(0, 4, 5, 6);
+            public static final IntSetting PRESET =
+                    intChoice("caustica.rt.dlssRr.preset", "dlss-rr.preset", 0, PRESET_STEPS);
 
             // NVSDK_NGX_PerfQuality_Value. Per NVIDIA's DLSS-RR programming guide, Ray Reconstruction only
             // supports Performance(0), Balanced(1), Quality(2), Ultra-Performance(3), and DLAA(5) —
@@ -671,8 +675,13 @@ public final class CausticaConfig {
         /** DLSS Frame Generation. Default off; gated additionally by hardware/driver availability. */
         public static final class Fg {
             public static final BooleanSetting ENABLED = bool("caustica.rt.fg", "frame-generation.enabled", false);
+            // 0 selects dynamic generation (target the display refresh rate); positive values are the
+            // number of additional generated frames per rendered frame.
             public static final IntSetting MULTI_FRAME_COUNT =
-                    intAtLeast("caustica.rt.fg.multiFrameCount", "frame-generation.multi-frame-count", 1, 1);
+                    intAtLeast("caustica.rt.fg.multiFrameCount", "frame-generation.multi-frame-count", 1, 0);
+            /** Create-time DLSS-G Lite Candidate Blending switch; trades some generated-frame quality for cost. */
+            public static final BooleanSetting LITE_CANDIDATE_BLENDING =
+                    bool("caustica.rt.fg.liteCandidateBlending", "frame-generation.lite-candidate-blending", false);
 
             private Fg() {
             }

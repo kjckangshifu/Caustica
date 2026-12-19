@@ -1,6 +1,7 @@
 package dev.comfyfluffy.caustica.rt.entity;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.model.geom.builders.UVPair;
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -293,8 +294,8 @@ public final class RtEntityCapture implements VertexConsumer {
             pose.transformPosition(p.x(), p.y(), p.z(), scratch);
             long uv = quad.packedUV(i);
             qx[n] = scratch.x; qy[n] = scratch.y; qz[n] = scratch.z;
-            qu[n] = Float.intBitsToFloat((int) (uv >>> 32));
-            qv[n] = Float.intBitsToFloat((int) uv);
+            qu[n] = UVPair.unpackU(uv);
+            qv[n] = UVPair.unpackV(uv);
             qnx[n] = 0f; qny[n] = 0f; qnz[n] = 0f; // no authored normal → emitQuad falls back to geometric
             qcol[n] = color;
             if (++n == 4) {
@@ -418,6 +419,7 @@ public final class RtEntityCapture implements VertexConsumer {
     @Override public VertexConsumer setUv(float u, float v) { return this; }
     @Override public VertexConsumer setUv1(int u, int v) { return this; }
     @Override public VertexConsumer setUv2(int u, int v) { return this; }
+    @Override public VertexConsumer setUv3(float u, float v) { return this; }
     @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
     @Override public VertexConsumer setLineWidth(float width) { return this; }
 }

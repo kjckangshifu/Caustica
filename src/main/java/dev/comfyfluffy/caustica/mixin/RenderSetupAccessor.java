@@ -1,11 +1,13 @@
 package dev.comfyfluffy.caustica.mixin;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
+import net.minecraft.client.renderer.oit.OitStage;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Exposes {@link RenderSetup}'s package-private {@code textures} map (sampler name → texture binding).
@@ -22,6 +24,6 @@ public interface RenderSetupAccessor {
     @Accessor("textures")
     Map<String, ?> caustica$textures();
 
-    @Accessor("pipeline")
-    RenderPipeline caustica$pipeline();
+    @Accessor("pipelineProvider")
+    Function<OitStage, RenderPipeline> caustica$pipelineProvider();
 }

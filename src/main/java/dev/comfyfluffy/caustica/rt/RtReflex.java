@@ -5,11 +5,15 @@ import dev.comfyfluffy.caustica.CausticaMod;
 
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.NVLowLatency2;
+import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkLatencySleepInfoNV;
 import org.lwjgl.vulkan.VkLatencySleepModeInfoNV;
+import org.lwjgl.vulkan.VkPresentIdKHR;
+import org.lwjgl.vulkan.VkPresentInfoKHR;
+import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreTypeCreateInfo;
 import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
@@ -41,6 +45,10 @@ import java.nio.LongBuffer;
  * redraw when opening a world), which would otherwise resend a stale, already-used presentID and violate
  * {@code VUID-VkPresentIdKHR-presentIds-04999} ("each presentIds entry must be greater than all previously
  * submitted present ids").
+ *
+ * <p>DLSS Frame Generation's extra presents also go through {@link #present}; each consumes a unique
+ * presentID and gets its own PRESENT_START/END markers, while only the real present gets a final
+ * RENDERSUBMIT_END marker.
  */
 public final class RtReflex {
     public static final RtReflex INSTANCE = new RtReflex();
@@ -85,40 +93,90 @@ public final class RtReflex {
         return ++presentCounter;
     }
 
+    /**
+     * Present a swapchain image and, while Reflex is active on this swapchain, emit per-present markers and
+     * chain a unique {@code VkPresentIdKHR} onto {@code presentInfo}. Frame Generation's generated presents
+     * pass {@code includeRenderSubmitEnd=false}; the real present passes {@code true}. All presents share the
+     * same monotonic presentID sequence so VK_KHR_present_id ordering stays valid.
+     */
+    public int present(VkDevice device, VkQueue queue, long swapchain, VkPresentInfoKHR presentInfo,
+                       boolean includeRenderSubmitEnd) {
+        if (!enabled() || failed || swapchain == 0L || swapchain != sleepModeSwapchain) {
+            return KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+        }
+        long presentId = advancePresentId();
+        if (includeRenderSubmitEnd) {
+            marker(device, swapchain, MARKER_RENDERSUBMIT_END, presentId);
+        }
+        marker(device, swapchain, MARKER_PRESENT_START, presentId);
+        int result;
+        if (RtDeviceBringup.presentIdEnabled()) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkPresentIdKHR vkPresentId = VkPresentIdKHR.calloc(stack).sType$Default()
+                        .pNext(presentInfo.pNext())
+                        .swapchainCount(1)
+                        .pPresentIds(stack.longs(presentId));
+                presentInfo.pNext(vkPresentId.address());
+                result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+            }
+        } else {
+            result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
+        }
+        marker(device, swapchain, MARKER_PRESENT_END, presentId);
+        return result;
+    }
+
     /** The swapchain {@link #applySleepMode} last successfully applied to, or 0 if none (not yet ready). */
     public long appliedSwapchain() {
         return sleepModeSwapchain;
     }
 
     /**
-     * Apply (or refresh) the sleep-mode config on {@code swapchain}. Cheap no-op when already applied for
-     * this exact swapchain handle with unchanged boost/interval config; safe to call every frame from the
-     * swapchain-configure path. Must be called at least once per swapchain (creation, and again whenever the
-     * swapchain is recreated, e.g. resize) before {@link #sleep}/{@link #marker} do anything.
+     * Apply, refresh, or disable the sleep-mode config on {@code swapchain}. Cheap no-op when the desired
+     * state already matches this exact swapchain handle; safe to call every frame from the swapchain-configure
+     * and present paths, so Video Settings changes take effect without recreating the swapchain. Must be
+     * called at least once per swapchain before {@link #sleep}/{@link #marker} do anything.
      */
     public void applySleepMode(VkDevice device, long swapchain) {
-        if (!enabled() || failed || swapchain == 0L) {
+        if (!RtDeviceBringup.reflexEnabled() || failed || swapchain == 0L) {
             return;
         }
-        boolean boost = CausticaConfig.Rt.Reflex.LOW_LATENCY_BOOST.value();
-        int minIntervalUs = CausticaConfig.Rt.Reflex.MINIMUM_INTERVAL_US.value();
-        if (swapchain == sleepModeSwapchain && boost == lastBoost && minIntervalUs == lastMinIntervalUs) {
+        boolean wanted = CausticaConfig.Rt.Reflex.ENABLED.value();
+        boolean appliedHere = sleepModeSwapchain == swapchain;
+        if (!wanted && !appliedHere) {
+            if (sleepModeSwapchain != 0L && sleepModeSwapchain != swapchain) {
+                sleepModeSwapchain = 0L; // stale handle after swapchain recreation
+            }
+            return;
+        }
+        boolean boost = wanted && CausticaConfig.Rt.Reflex.LOW_LATENCY_BOOST.value();
+        int minIntervalUs = wanted ? CausticaConfig.Rt.Reflex.MINIMUM_INTERVAL_US.value() : 0;
+        if (wanted && appliedHere && boost == lastBoost && minIntervalUs == lastMinIntervalUs) {
             return;
         }
         try {
-            ensureSemaphore(device);
+            if (wanted) {
+                ensureSemaphore(device);
+            }
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkLatencySleepModeInfoNV info = VkLatencySleepModeInfoNV.calloc(stack).sType$Default()
-                        .lowLatencyMode(true).lowLatencyBoost(boost).minimumIntervalUs(minIntervalUs);
+                        .lowLatencyMode(wanted).lowLatencyBoost(boost).minimumIntervalUs(minIntervalUs);
                 int r = NVLowLatency2.vkSetLatencySleepModeNV(device, swapchain, info);
                 if (r != VK10.VK_SUCCESS) {
                     throw new IllegalStateException("vkSetLatencySleepModeNV failed: " + r);
                 }
             }
-            sleepModeSwapchain = swapchain;
-            lastBoost = boost;
-            lastMinIntervalUs = minIntervalUs;
-            CausticaMod.LOGGER.info("Reflex: sleep mode applied (boost={}, minIntervalUs={})", boost, minIntervalUs);
+            if (wanted) {
+                sleepModeSwapchain = swapchain;
+                lastBoost = boost;
+                lastMinIntervalUs = minIntervalUs;
+                CausticaMod.LOGGER.info("Reflex: sleep mode applied (boost={}, minIntervalUs={})", boost, minIntervalUs);
+            } else {
+                sleepModeSwapchain = 0L;
+                lastBoost = false;
+                lastMinIntervalUs = 0;
+                CausticaMod.LOGGER.info("Reflex: sleep mode disabled");
+            }
         } catch (Throwable t) {
             failed = true;
             CausticaMod.LOGGER.error("Reflex: applySleepMode failed; Reflex disabled for session", t);

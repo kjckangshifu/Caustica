@@ -2,11 +2,11 @@ package dev.comfyfluffy.caustica.rt;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.textures.GpuTexture;
-import com.mojang.blaze3d.textures.GpuTextureView;
-import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
-import com.mojang.blaze3d.vulkan.VulkanGpuTexture;
-import com.mojang.blaze3d.vulkan.VulkanGpuTextureView;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.client.CausticaJitter;
@@ -63,6 +63,7 @@ import dev.comfyfluffy.caustica.rt.pipeline.RtSkyLut;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDisplayPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDlssRr;
+import dev.comfyfluffy.caustica.rt.pipeline.RtDlssSr;
 import dev.comfyfluffy.caustica.rt.overlay.RtWorldOverlay;
 import dev.comfyfluffy.caustica.rt.pipeline.RtHdrCompositePipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtSdrPresentPipeline;
@@ -78,13 +79,15 @@ import java.util.Objects;
 
 /**
  * On-screen composite. Each frame, ray-trace into a render-res storage image (+ guide buffers), use
- * DLSS Ray Reconstruction to denoise and upscale it to display res, write that into a storage-capable
+ * DLSS Ray Reconstruction to denoise and upscale it (or DLSS Super Resolution as an upscale-only fallback),
+ * write that into a storage-capable
  * copy of the world color, and copy the result back to the world target at the
  * end-of-world seam. Gated by {@code -Dcaustica.rt=true}.
  *
  * <p>The path tracer and its guide buffers run at the configured render scale of display res with a per-frame
- * sub-pixel camera jitter; DLSS-RR ({@link RtDlssRr}) reconstructs the display-res image. With RR
- * disabled the trace runs at 1:1 and a linear blit stands in for the upscale (a raw, noisy reference).
+ * sub-pixel camera jitter; DLSS-RR ({@link RtDlssRr}) reconstructs the display-res image, and
+ * {@link RtDlssSr} takes over with its own optimal render size if RR is disabled or fails. When neither
+ * upscaler is available the trace runs at 1:1 and a linear blit handles display mapping.
  *
  * <p>Traces the extracted {@link RtTerrain} with perspective camera rays (camera matrices captured
  * each frame via {@link #captureFrame}); writes nothing until terrain is available.
@@ -244,8 +247,8 @@ public final class RtComposite {
     private RtImage gMotion;
     private RtImage gSpecAlbedo;
     private RtImage gSpecMotion;
-    // Display-res RT image the display mapper reads: DLSS-RR writes it (render -> display denoise+upscale), or a
-    // linear blit of `output` fills it when RR is off/unavailable (the no-RR reference / fallback).
+    // Display-res RT image the display mapper reads: DLSS-RR (denoise+upscale), DLSS-SR (upscale only) or a
+    // linear blit of `output` when neither upscaler is usable.
     private RtImage rrOutput;
     private final RtExposure exposure = new RtExposure();
 
@@ -254,10 +257,13 @@ public final class RtComposite {
     private int displayH = -1;
     private int renderW = -1;
     private int renderH = -1;
-    // What ensureOutput last sized the render/guide images for, so a quality change (or RR being
-    // toggled) at a fixed window size is noticed even though displayW/displayH didn't change.
-    private boolean renderSizeRrEnabled;
-    private int renderSizeRrQuality = Integer.MIN_VALUE;
+    // What ensureOutput last sized the render/guide images for, so a quality change, RR failure or
+    // toggling an upscaler is noticed even though displayW/displayH didn't change.
+    private static final int UPSCALER_NONE = 0;
+    private static final int UPSCALER_RR = 1;
+    private static final int UPSCALER_SR = 2;
+    private int renderSizeUpscaler = UPSCALER_NONE;
+    private int renderSizeUpscalerQuality = Integer.MIN_VALUE;
 
     // Motion-vector reprojection state: the previous frame's camera-relative view-projection and
     // camera position, read into the push constant each frame then advanced at frame end.
@@ -812,7 +818,7 @@ public final class RtComposite {
     private static long celestialsAtlasView() {
         try {
             GpuTextureView view = Minecraft.getInstance().getAtlasManager()
-                    .getAtlasOrThrow(AtlasIds.CELESTIALS).getTextureView();
+                    .getAtlasOrThrow(AtlasIds.CELESTIALS).getTexture().textureView();
             return vkImageView(view);
         } catch (Exception e) {
             return 0L;
@@ -890,17 +896,27 @@ public final class RtComposite {
         }
     }
 
+    private static int selectUpscaler() {
+        if (RtDlssRr.enabled() && !RtDlssRr.INSTANCE.hasFailed()) {
+            return UPSCALER_RR;
+        }
+        if (!RtDlssSr.INSTANCE.hasFailed()) {
+            return UPSCALER_SR;
+        }
+        return UPSCALER_NONE;
+    }
+
     private void ensureOutput(RtContext ctx, int width, int height) {
         // Debug presentation is downstream of the ordinary frame graph and must not change the image
         // being inspected. In particular, toggling it must not rebuild at native resolution or disable
         // the RR path whose render-resolution guide inputs the debug pass visualizes.
-        boolean rrEnabled = RtDlssRr.enabled();
-        int rrQuality = rrEnabled ? RtDlssRr.quality() : Integer.MIN_VALUE;
+        int upscaler = selectUpscaler();
+        int upscalerQuality = upscaler == UPSCALER_NONE ? Integer.MIN_VALUE : RtDlssRr.quality();
         if (output != null && continuationQueue != null
                 && displayImage != null && hdrDisplayImage != null && rrOutput != null
                 && bloomLevels.length > 0 && exposure.ready()
                 && displayW == width && displayH == height
-                && renderSizeRrEnabled == rrEnabled && renderSizeRrQuality == rrQuality) {
+                && renderSizeUpscaler == upscaler && renderSizeUpscalerQuality == upscalerQuality) {
             return;
         }
         ctx.waitIdle(); // resize is rare; no in-flight frame may use the old image/descriptor
@@ -922,16 +938,27 @@ public final class RtComposite {
 
         displayW = width;
         displayH = height;
-        // The path tracer + its guide buffers run at render res; DLSS-RR (or a fallback blit) upscales
-        // to display res. With RR off there is no reconstruction pass, so trace at 1:1 for a faithful reference.
-        // With RR on, ask NGX what render resolution its chosen quality mode actually expects rather
-        // than assuming a fixed ratio: different quality modes (and driver versions) use different
-        // ratios, and DLSSD's own optimal-settings query is the source of truth for what it will accept.
-        int[] optimal = rrEnabled ? RtDlssRr.INSTANCE.queryOptimalRenderSize(width, height) : null;
+        // The path tracer + guide buffers run at the upscaler's optimal render resolution. RR is preferred
+        // when enabled; if it is disabled or fails, DLSS-SR gets the fallback with its own optimal size.
+        // If neither upscaler is usable, trace at 1:1 and let the blit fallback handle display mapping.
+        int[] optimal = null;
+        if (upscaler == UPSCALER_RR) {
+            optimal = RtDlssRr.INSTANCE.queryOptimalRenderSize(width, height);
+            if (optimal == null) {
+                upscaler = selectUpscaler();
+            }
+        }
+        if (optimal == null && upscaler == UPSCALER_SR) {
+            optimal = RtDlssSr.INSTANCE.queryOptimalRenderSize(width, height);
+        }
+        if (optimal == null) {
+            upscaler = UPSCALER_NONE;
+            upscalerQuality = Integer.MIN_VALUE;
+        }
         renderW = optimal != null ? optimal[0] : width;
         renderH = optimal != null ? optimal[1] : height;
-        renderSizeRrEnabled = rrEnabled;
-        renderSizeRrQuality = rrQuality;
+        renderSizeUpscaler = upscaler;
+        renderSizeUpscalerQuality = upscalerQuality;
 
         // RT traces and DLSS-RR reconstruct scene-linear ACEScg in an HDR R16G16B16A16_SFLOAT target,
         // so radiance > 1 and wide-gamut colour survive to the display seam. displayImage stays
@@ -1039,18 +1066,18 @@ public final class RtComposite {
         int debugView = debugView();
         RtTerrain terrain = RtTerrain.currentOrNull();
         try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope frameLabel = RtDebugLabels.scope(ctx, cmd, "composite frame")) {
-            // RR drives the upscale: trace + jitter at render res, DLSS-RR denoises+upscales to display.
-            // A debug view observes this ordinary path; it never changes jitter or disables RR.
-            boolean rrPath = RtDlssRr.enabled();
+            // The selected upscaler drives the render resolution: RR denoises+upscales, SR only upscales.
+            // A debug view observes this ordinary path; it never changes jitter or disables upscaling.
+            boolean useUpscaler = renderSizeUpscaler != UPSCALER_NONE;
             float jitterX = 0f;
             float jitterY = 0f;
-            if (rrPath) {
+            if (useUpscaler) {
                 CausticaJitter.INSTANCE.prepare(renderW, renderH, displayW);
                 jitterX = CausticaJitter.INSTANCE.jitterPixelsX() * jitterSignX();
                 jitterY = CausticaJitter.INSTANCE.jitterPixelsY() * jitterSignY();
             }
 
-            boolean rrDone = false;
+            boolean upscalerDone = false;
             // Select the next BDA ring slot; the generated WorldPushData serializer fills it once all
             // frame-derived values (including entity addresses and block-breaking entries) are known.
             pushSlot = (pushSlot + 1) % PUSH_RING;
@@ -1213,20 +1240,27 @@ public final class RtComposite {
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // RT writes visible to DLSS reads
             // DLSS-RR denoise + upscale. The RT pass wrote noisy color (render res) + guides;
             // RR reads them and writes the display-res denoised result straight into rrOutput.
-            if (rrPath && RtDlssRr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
+            if (renderSizeUpscaler == UPSCALER_RR
+                    && RtDlssRr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-RR evaluate");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.dlssRr")) {
-                    rrDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, gAlbedo,
+                    upscalerDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, gAlbedo,
                             gSpecAlbedo, gNormal, gSpecMotion, rrOutput, renderW, renderH, displayW, displayH,
                             -jitterX, -jitterY, frameViewRotation, frameProjection);
                 }
+            } else if (renderSizeUpscaler == UPSCALER_SR
+                    && RtDlssSr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-SR evaluate");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
+                    upscalerDone = RtDlssSr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, rrOutput,
+                            renderW, renderH, displayW, displayH, -jitterX, -jitterY);
+                }
             }
 
-            // When DLSS-RR did not produce the display-res image (disabled or a runtime failure), bring
-            // the render-res trace up to display res with a linear blit so the display mapper and
-            // downstream debug pass always have a valid display-res scene image. With RR off
-            // render == display, so this is a 1:1 copy.
-            if (!rrDone) {
+            // When the selected upscaler did not produce the display-res image (disabled, unavailable
+            // or a runtime failure), bring the render-res trace up to display res with a linear blit so
+            // the display mapper and debug pass always have a valid display-res scene image.
+            if (!upscalerDone) {
                 VulkanCommandEncoder.memoryBarrier(cmd, stack);
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "fallback upscale");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
@@ -1321,7 +1355,7 @@ public final class RtComposite {
                 if (progresses == null || progresses.isEmpty()) {
                     continue;
                 }
-                int stage = Mth.clamp(progresses.last().getProgress(), 0, 9);
+                int stage = Math.clamp(progresses.last().getProgress(), 0, 9);
                 BlockPos pos = BlockPos.of(entry.getLongKey());
                 int slot = RtEntityTextures.INSTANCE.slotFor(ModelBakery.DESTROY_TYPES.get(stage));
                 result[count++] = new BreakEntry(new Int4(
@@ -1347,7 +1381,7 @@ public final class RtComposite {
      * from these values, keeping atmospheric evaluation in one implementation.
      *
      * <p>The angles come from the camera's {@link EnvironmentAttributeProbe} rather than from the tick:
-     * in 26.2 they are timeline tracks driven through a cubic-bezier ease, and a datapack can replace the
+     * they are timeline tracks driven through a cubic-bezier ease, and a datapack can replace the
      * track outright, so the probe is the only source that stays correct for a custom dimension.
      *
      * <p>The sky-view LUT's viewer altitude tracks the camera's real world height above sea level, not
@@ -1464,9 +1498,8 @@ public final class RtComposite {
         // Teardown runs after the device is idle (CLIENT_STOPPING waits), so the TLAS ring's slots are no
         // longer in flight and can be freed immediately.
         tlasRing.destroy();
-        if (RtDlssRr.enabled()) {
-            RtDlssRr.INSTANCE.destroy();
-        }
+        RtDlssRr.INSTANCE.destroy();
+        RtDlssSr.INSTANCE.destroy();
         if (displayImage != null) {
             displayImage.destroy();
             displayImage = null;
@@ -1600,7 +1633,7 @@ public final class RtComposite {
 
     private static long blockAlbedoAtlasView() {
         GpuTextureView view = Minecraft.getInstance().getTextureManager()
-                .getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+                .getTexture(TextureAtlas.LOCATION_BLOCKS).textureView();
         return vkImageView(view);
     }
 
@@ -2004,9 +2037,10 @@ public final class RtComposite {
             fgMatTmp.set(mvPrevProjView).invert();
             fgPrevToClip.set(mvCurProjView).mul(fgMatTmp);
         }
-        if (index < 1 || index > fgInterp.length || fgInterp[index - 1] == null) {
+        if (index < 1 || index > count || index > fgInterp.length || fgInterp[index - 1] == null) {
             throw new IllegalStateException(
-                    "fgInterpolate index " + index + " out of range for fgInterp[" + fgInterp.length + "]");
+                    "fgInterpolate index " + index + " out of range for count " + count
+                            + " (capacity " + fgInterp.length + ")");
         }
         RtImage out = fgInterp[index - 1];
         // Only feed hudless/ui when they exist AND match this frame's backbuffer size — a stale or mismatched
@@ -2055,17 +2089,23 @@ public final class RtComposite {
     }
 
     private void ensureFgInterp(RtContext ctx, int count, int w, int h, int fmt) {
-        if (fgInterp.length == count && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt
-                && (count == 0 || fgInterp[0] != null)) {
+        int capacity = Math.max(count, RtDlssFg.INSTANCE.reservedGeneratedFrames());
+        if (fgInterp.length >= capacity && fgInterpW == w && fgInterpH == h && fgInterpFormat == fmt
+                && (capacity == 0 || fgInterp[0] != null)) {
             return;
         }
-        for (RtImage img : fgInterp) {
-            if (img != null) {
-                img.destroy();
+        if (fgInterp.length > 0) {
+            // Only a resolution/format change or a fixed multiplier change resizes this pool. Dynamic
+            // changes reuse the preallocated images, so the render thread never waits for generation count.
+            ctx.waitIdle();
+            for (RtImage img : fgInterp) {
+                if (img != null) {
+                    img.destroy();
+                }
             }
         }
-        fgInterp = new RtImage[count];
-        for (int i = 0; i < count; i++) {
+        fgInterp = new RtImage[capacity];
+        for (int i = 0; i < capacity; i++) {
             fgInterp[i] = ctx.createStorageImage(w, h, fmt, "FG interp " + i + " " + w + "x" + h);
         }
         fgInterpW = w;

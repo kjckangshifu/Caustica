@@ -1,11 +1,11 @@
 package dev.comfyfluffy.caustica.mixin;
 
-import com.mojang.blaze3d.systems.CommandEncoderBackend;
-import com.mojang.blaze3d.systems.GpuSurface;
-import com.mojang.blaze3d.textures.GpuTextureView;
-import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
-import com.mojang.blaze3d.vulkan.VulkanDevice;
-import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
+import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+import com.mojang.renderpearl.api.device.GpuSurface;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuSurface;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.rt.RtComposite;
@@ -24,6 +24,7 @@ import org.lwjgl.vulkan.VkPresentIdKHR;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSurfaceFormatKHR;
+import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
 import org.lwjgl.vulkan.VkSwapchainLatencyCreateInfoNV;
 import org.spongepowered.asm.mixin.Final;
@@ -108,7 +109,7 @@ public abstract class VulkanGpuSurfaceMixin {
 	@Unique
 	private int caustica$metadataPeakNits = -1;
 
-	@Inject(method = "<init>(Lcom/mojang/blaze3d/vulkan/VulkanDevice;J)V", at = @At("TAIL"))
+	@Inject(method = "<init>(Lcom/mojang/renderpearl/backend/vulkan/VulkanDevice;J)V", at = @At("TAIL"))
 	private void caustica$logHdrCapabilities(VulkanDevice device, long windowHandle, CallbackInfo ci) {
 		try {
 			RtHdr.logSurfaceCapabilities(this.device.vkDevice().getPhysicalDevice(), this.surface, this.swapchainImageFormat);
@@ -227,18 +228,20 @@ public abstract class VulkanGpuSurfaceMixin {
 	 * there (currently nothing else chains one). The extra struct is stack-allocated and only needs to
 	 * survive this call — Vulkan reads pNext chains synchronously during {@code vkCreateSwapchainKHR}, it
 	 * doesn't retain the pointer afterward, so freeing it when this method's stack frame pops is safe even
-	 * though {@code pCreateInfo} isn't touched again after this point in {@code configure()}. No-op (calls
-	 * through unchanged) when Reflex isn't enabled + device-supported.
+	 * though {@code pCreateInfo} isn't touched again after this point in {@code configure()}. The latency
+	 * capability is created whenever the device supports Reflex so the Video Settings toggle can change
+	 * live; {@code vkSetLatencySleepModeNV} still decides whether latency sleep is active.
 	 */
 	@Redirect(method = "configure",
 			at = @At(value = "INVOKE",
 					target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkCreateSwapchainKHR(Lorg/lwjgl/vulkan/VkDevice;Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
 	private int caustica$createSwapchainWithReflex(VkDevice device, VkSwapchainCreateInfoKHR pCreateInfo,
 			VkAllocationCallbacks pAllocator, LongBuffer pSwapchain) {
-		if (!RtDeviceBringup.reflexEnabled()) {
-			return KHRSwapchain.vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
+			caustica$fitSwapchainToFrameGeneration(pCreateInfo, stack);
+			if (!RtDeviceBringup.reflexEnabled()) {
+				return KHRSwapchain.vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+			}
 			VkSwapchainLatencyCreateInfoNV latency = VkSwapchainLatencyCreateInfoNV.calloc(stack).sType$Default();
 			latency.pNext(pCreateInfo.pNext());
 			latency.latencyModeEnable(true);
@@ -248,10 +251,37 @@ public abstract class VulkanGpuSurfaceMixin {
 	}
 
 	/**
+	 * A frame with N generated frames consumes N+1 swapchain images (generated then real). Keep one more
+	 * image available for the presentation engine; otherwise a live multiplier increase exhausts a
+	 * three-image swapchain and the next acquire blocks for the full timeout.
+	 */
+	@Unique
+	private void caustica$fitSwapchainToFrameGeneration(VkSwapchainCreateInfoKHR pCreateInfo, MemoryStack stack) {
+		int generated = dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.INSTANCE.reservedGeneratedFrames();
+		int wanted = generated + 2;
+		VkSurfaceCapabilitiesKHR caps = VkSurfaceCapabilitiesKHR.calloc(stack);
+		if (KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+				this.device.vkDevice().getPhysicalDevice(), this.surface, caps) != VK10.VK_SUCCESS) {
+			return;
+		}
+		int max = caps.maxImageCount() == 0 ? Integer.MAX_VALUE : caps.maxImageCount();
+		int requested = Math.min(Math.max(wanted, caps.minImageCount()), max);
+		if (requested > pCreateInfo.minImageCount()) {
+			pCreateInfo.minImageCount(requested);
+		}
+		if (max < wanted) {
+			CausticaMod.LOGGER.warn("DLSS-FG: surface supports at most {} swapchain images, but {}x Frame "
+					+ "Generation needs {}; lower the multiplier or disable Frame Generation",
+					max, generated + 1, wanted);
+		}
+	}
+
+	/**
 	 * Reapply the Reflex sleep-mode config for the configured swapchain. The configuration
 	 * is scoped to a specific swapchain object, so it must be re-called whenever {@code configure()} builds a
 	 * new one (e.g. resize) — {@link RtReflex#applySleepMode} is idempotent (no-op if unchanged), so calling
-	 * it unconditionally here is cheap. No-op when Reflex isn't enabled + device-supported.
+	 * it unconditionally here is cheap. {@link RtReflex#applySleepMode} itself applies or disables the
+	 * mode from the current Video Settings toggle.
 	 */
 	@Inject(method = "configure", at = @At("TAIL"))
 	private void caustica$applySwapchainExtensionState(GpuSurface.Configuration config, CallbackInfo ci) {
@@ -268,47 +298,23 @@ public abstract class VulkanGpuSurfaceMixin {
 			CausticaMod.LOGGER.info("DLSS-FG: swapchain present mode = {} (FIFO required for generated frames "
 					+ "to actually display; MAILBOX/IMMEDIATE will silently drop them — enable V-Sync if not FIFO)",
 					config.presentMode());
+			CausticaMod.LOGGER.info("DLSS-FG: swapchain has {} image(s) for {}x Frame Generation",
+					this.swapchainImages.size(),
+					dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.INSTANCE.effectiveMultiFrameCount() + 1);
 		}
 	}
 
 	/**
-	 * Emit PRESENT_START/END markers around the real frame's present and, when
-	 * {@code VK_KHR_present_id} is enabled) chaining a {@code VkPresentIdKHR} onto it so the marker's
-	 * {@code presentID} correlates with this exact present call. The FG-generated extra presents
-	 * ({@link RtFramePresenter}) are deliberately NOT marked/present-id'd — Reflex paces/measures the real
-	 * frame only. No-op passthrough unless Reflex has successfully applied sleep mode for this swapchain.
+	 * Present the real frame through the shared Reflex present path: this emits RENDERSUBMIT_END plus the
+	 * real frame's PRESENT_START/END markers and chains its unique {@code VkPresentIdKHR}. Frame Generation's
+	 * extra presents use the same path from {@link RtFramePresenter} with per-present PRESENT markers only.
+	 * No-op passthrough unless Reflex has successfully applied sleep mode for this swapchain.
 	 */
 	@Redirect(method = "present",
 			at = @At(value = "INVOKE",
 					target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkQueuePresentKHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkPresentInfoKHR;)I"))
 	private int caustica$presentWithReflex(VkQueue queue, VkPresentInfoKHR presentInfo) {
-		boolean reflexActive = RtReflex.enabled() && this.swapchain == RtReflex.INSTANCE.appliedSwapchain();
-		if (!reflexActive) {
-			return KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
-		}
-		VkDevice vkDevice = this.device.vkDevice();
-		// Own counter (not currentSimFrameId()): Minecraft can present outside the normal tick loop (e.g.
-		// Minecraft.setScreenAndShow's synchronous redraw when opening a world), so presentID must advance on
-		// every actual vkQueuePresentKHR call, not just once per sleep()/runTick — otherwise a stale, already-
-		// used id gets resent and VUID-VkPresentIdKHR-presentIds-04999 fires.
-		long presentId = RtReflex.INSTANCE.advancePresentId();
-		RtReflex.INSTANCE.marker(vkDevice, this.swapchain, RtReflex.MARKER_RENDERSUBMIT_END, presentId);
-		RtReflex.INSTANCE.marker(vkDevice, this.swapchain, RtReflex.MARKER_PRESENT_START, presentId);
-		int result;
-		if (RtDeviceBringup.presentIdEnabled()) {
-			try (MemoryStack stack = MemoryStack.stackPush()) {
-				VkPresentIdKHR vkPresentId = VkPresentIdKHR.calloc(stack).sType$Default()
-						.pNext(presentInfo.pNext())
-						.swapchainCount(1)
-						.pPresentIds(stack.longs(presentId));
-				presentInfo.pNext(vkPresentId.address());
-				result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
-			}
-		} else {
-			result = KHRSwapchain.vkQueuePresentKHR(queue, presentInfo);
-		}
-		RtReflex.INSTANCE.marker(vkDevice, this.swapchain, RtReflex.MARKER_PRESENT_END, presentId);
-		return result;
+		return RtReflex.INSTANCE.present(this.device.vkDevice(), queue, this.swapchain, presentInfo, true);
 	}
 
 	/**
@@ -370,7 +376,7 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private static long caustica$vkImageView(GpuTextureView view) {
-		return view instanceof com.mojang.blaze3d.vulkan.VulkanGpuTextureView v ? v.vkImageView() : 0L;
+		return view instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v ? v.vkImageView() : 0L;
 	}
 
 	/**
@@ -385,7 +391,7 @@ public abstract class VulkanGpuSurfaceMixin {
 		if (this.currentImageIndex < 0 || !RtFramePresenter.INSTANCE.isActive()) {
 			return;
 		}
-		long srcImage = textureView.texture() instanceof com.mojang.blaze3d.vulkan.VulkanGpuTexture t ? t.vkImage() : 0L;
+		long srcImage = textureView.texture() instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture t ? t.vkImage() : 0L;
 		long srcView = caustica$vkImageView(textureView);
 		if (srcImage == 0L) {
 			return;
@@ -422,9 +428,11 @@ public abstract class VulkanGpuSurfaceMixin {
 
 	// Present the FG-generated frame(s) acquired/recorded at blitFromTexture TAIL — at present() HEAD, after
 	// Minecraft.java's encoder.submit() has flushed (so our present semaphores are signaled) and before MC
-	// presents the real frame, giving display order generated-then-real.
+	// presents the real frame, giving display order generated-then-real. This is also the per-frame refresh
+	// point for Reflex's sleep-mode settings, so video-option changes take effect without a swapchain rebuild.
 	@Inject(method = "present", at = @At("HEAD"))
 	private void caustica$flushGeneratedPresents(CallbackInfo ci) {
-		RtFramePresenter.INSTANCE.flushPendingPresents(this.swapchain, this.presentQueue);
+		RtReflex.INSTANCE.applySleepMode(this.device.vkDevice(), this.swapchain);
+		RtFramePresenter.INSTANCE.flushPendingPresents(this.device.vkDevice(), this.swapchain, this.presentQueue);
 	}
 }

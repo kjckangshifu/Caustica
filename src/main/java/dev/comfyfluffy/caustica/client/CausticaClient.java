@@ -23,11 +23,9 @@ public final class CausticaClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		CausticaMod.LOGGER.info("Caustica client initialized");
 
-		// Class-init runs DebugScreenEntries.register(...) via its ID field; touching the class here
-		// makes the entry discoverable in F3's entry list. Off by default -- the player opts in the
-		// same way as any other optional vanilla entry (e.g. GPU utilization).
-		@SuppressWarnings("unused")
-		Object registerExposureDebugEntry = RtExposureDebugEntry.ID;
+		// Register the optional F3 exposure entry while Fabric leaves the client registries writable. It is
+		// opt-in like any other optional debug entry.
+		RtExposureDebugEntry.register();
 
 		// The GpuDevice exists well before the first tick, so a one-shot at tick start
 		// runs on the render thread with the device idle between frames.
@@ -58,11 +56,9 @@ public final class CausticaClient implements ClientModInitializer {
 					// until we're in a world with the block atlas loaded, or once already created.
 					RtComposite.INSTANCE.ensureResourcesReady(ctx);
 					RtTerrain.update(ctx);
-					// Log DLSS-FG availability once when frame generation is enabled (capability query only;
-					// the present-loop integration that consumes it is built separately).
-					if (dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.enabled()) {
-						dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.INSTANCE.probeAvailabilityOnce();
-					}
+					// Query DLSS-FG availability and the multi-frame cap even while the feature is disabled so
+					// the Video Settings UI can expose the hardware-bounded options before the user enables it.
+					dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg.INSTANCE.probeAvailabilityOnce();
 				}
 			}
 		});

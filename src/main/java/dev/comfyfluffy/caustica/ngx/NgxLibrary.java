@@ -100,12 +100,14 @@ public final class NgxLibrary {
 				FunctionDescriptor.of(ValueLayout.JAVA_INT));
 		this.dlssgMultiFrameCountMax = optionalHandle(lookup, "ngxshim_dlssg_multi_frame_count_max",
 				FunctionDescriptor.of(ValueLayout.JAVA_INT));
-		// void* ngxshim_create_dlssg(cmd, u32 w, u32 h, u32 rw, u32 rh, int nativeBackbufferFormat)
+		// void* ngxshim_create_dlssg(cmd, u32 w, u32 h, u32 rw, u32 rh, int nativeBackbufferFormat, int liteCandidateBlending)
 		this.createDlssg = optionalHandle(lookup, "ngxshim_create_dlssg",
 				FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 		// int ngxshim_evaluate_dlssg(cmd, feature, [backbuffer/depth/mvec/hudless/ui/outInterp/outReal: view,img,fmt]*7,
-		//   w,h, mvecDepthW, mvecDepthH, mfCount, mfIndex, mvScaleX, mvScaleY, depthInv, hdr, camMotion, reset, 4 matrices)
+		//   w,h, mvecDepthW, mvecDepthH, mfCount, mfIndex, backbufferFrameId, evalFlags, fullscreenMode,
+		//   targetFrameRate, mvScaleX, mvScaleY, depthInv, hdr, camMotion, reset, 4 matrices)
 		this.evaluateDlssg = optionalHandle(lookup, "ngxshim_evaluate_dlssg",
 				FunctionDescriptor.of(ValueLayout.JAVA_INT,
 						ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
@@ -118,6 +120,8 @@ public final class NgxLibrary {
 						ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
 						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
 						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+						ValueLayout.JAVA_LONG,
+						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT,
 						ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
 						ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
 						ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
@@ -310,10 +314,10 @@ public final class NgxLibrary {
 	}
 
 	public MemorySegment createDlssg(long cmd, int width, int height, int renderWidth, int renderHeight,
-	                                 int nativeBackbufferFormat) {
+	                                 int nativeBackbufferFormat, int liteCandidateBlending) {
 		try {
 			return (MemorySegment) this.createDlssg.invokeExact(cmd, width, height, renderWidth, renderHeight,
-					nativeBackbufferFormat);
+					nativeBackbufferFormat, liteCandidateBlending);
 		} catch (Throwable t) {
 			throw new RuntimeException("ngxshim_create_dlssg failed", t);
 		}
@@ -328,7 +332,8 @@ public final class NgxLibrary {
 	                         long outputInterpView, long outputInterpImage, int outputInterpFormat,
 	                         long outputRealView, long outputRealImage, int outputRealFormat,
 	                         int width, int height, int mvecDepthWidth, int mvecDepthHeight,
-	                         int multiFrameCount, int multiFrameIndex,
+	                         int multiFrameCount, int multiFrameIndex, long backbufferFrameId,
+	                         int evalFlags, int fullscreenMode, float targetFrameRate,
 	                         float mvecScaleX, float mvecScaleY,
 	                         int depthInverted, int colorBuffersHDR, int cameraMotionIncluded, int reset,
 	                         MemorySegment cameraViewToClip, MemorySegment clipToCameraView,
@@ -343,7 +348,8 @@ public final class NgxLibrary {
 					outputInterpView, outputInterpImage, outputInterpFormat,
 					outputRealView, outputRealImage, outputRealFormat,
 					width, height, mvecDepthWidth, mvecDepthHeight,
-					multiFrameCount, multiFrameIndex, mvecScaleX, mvecScaleY,
+					multiFrameCount, multiFrameIndex, backbufferFrameId, evalFlags, fullscreenMode,
+					targetFrameRate, mvecScaleX, mvecScaleY,
 					depthInverted, colorBuffersHDR, cameraMotionIncluded, reset,
 					cameraViewToClip, clipToCameraView, clipToPrevClip, prevClipToClip);
 		} catch (Throwable t) {

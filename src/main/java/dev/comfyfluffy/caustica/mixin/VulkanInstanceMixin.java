@@ -1,7 +1,7 @@
 package dev.comfyfluffy.caustica.mixin;
 
 import com.llamalad7.mixinextras.sugar.Local;
-import com.mojang.blaze3d.vulkan.VulkanInstance;
+import com.mojang.renderpearl.backend.vulkan.VulkanInstance;
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.rt.VulkanDiagnostics;
 import java.util.Set;
@@ -32,7 +32,8 @@ public abstract class VulkanInstanceMixin {
 	private Set<String> enabledExtensions;
 
 	@Inject(method = "<init>", at = @At(value = "INVOKE", target = "Ljava/util/Set;size()I"))
-	private void caustica$addColorSpaceExtension(int debugVerbosity, boolean wantsDebugLabels, boolean validation,
+	private void caustica$addColorSpaceExtension(String applicationName, int applicationVersion,
+			int debugVerbosity, boolean validation,
 			CallbackInfo ci, @Local(ordinal = 0) Set<String> availableExtensions) {
 		if (availableExtensions.contains(SWAPCHAIN_COLORSPACE)) {
 			if (this.enabledExtensions.add(SWAPCHAIN_COLORSPACE)) {

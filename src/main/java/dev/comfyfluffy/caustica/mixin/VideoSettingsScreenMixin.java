@@ -69,6 +69,7 @@ public abstract class VideoSettingsScreenMixin {
         }
         list.addHeader(CAUSTICA$RT_HEADER);
         list.addSmall(RtVideoOptions.runtimeOptions());
+        RtVideoOptions.refreshFrameGenerationControls(list);
     }
 
     @Inject(method = "removed", at = @At("TAIL"))

@@ -4,20 +4,18 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vulkan.VulkanDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import dev.comfyfluffy.caustica.client.VanillaRenderController;
 import dev.comfyfluffy.caustica.client.WorldRenderScaler;
 import dev.comfyfluffy.caustica.rt.RtComposite;
 import dev.comfyfluffy.caustica.rt.RtReflex;
 import dev.comfyfluffy.caustica.rt.RtUiOverlay;
 import dev.comfyfluffy.caustica.rt.overlay.RtWorldOverlay;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.renderer.GameRenderer;
-import net.minecraft.client.renderer.SubmitNodeStorage;
-import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.PlayerRenderState;
 import org.joml.Matrix4f;
-import org.joml.Matrix4fc;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -27,11 +25,13 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Brackets the level-rendering section of {@link GameRenderer#render} with the
- * render-scale window: low-res textures are swapped into the main target just
- * before {@code renderLevel} (so the level frame graph, sky, entity outline and
- * post chains all run at reduced resolution) and restored + upscaled right
- * before the pre-GUI depth clear.
+ * Brackets the frame's level-rendering window, captures the level projection, and routes the
+ * hand/screen-effect/UI render passes into the shared overlay target.
+ *
+ * <p>{@code render()} drives the frame; {@code renderLevel()} draws the level and then its 3D HUD. The
+ * RT composite runs once after the HUD projection is established and before the hand. The whole 3D-HUD
+ * block is wrapped in the overlay redirect so Renderpearl passes created inside it target the overlay
+ * (see {@link FrontendCommandEncoderMixin}).
  */
 @Mixin(GameRenderer.class)
 public abstract class GameRendererMixin {
@@ -39,10 +39,8 @@ public abstract class GameRendererMixin {
 	@Final
 	private RenderTarget mainRenderTarget;
 
-	// Reset the UI overlay's per-frame clear latch at the very start of the frame (before the world, hand,
-	// or GUI render into it).
-	@Inject(method = "render(Lnet/minecraft/client/DeltaTracker;Z)V", at = @At("HEAD"))
-	private void caustica$beginOverlayFrame(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+	@Inject(method = "render()V", at = @At("HEAD"))
+	private void caustica$beginOverlayFrame(CallbackInfo ci) {
 		RtUiOverlay.beginFrame();
 		// Clear the stale HDR-present flag every frame: composite() only runs while a level renders, so on
 		// menu frames it would otherwise stay true from the last world frame and present a black HDR image.
@@ -59,55 +57,41 @@ public abstract class GameRendererMixin {
 		}
 	}
 
-	@Inject(method = "render(Lnet/minecraft/client/DeltaTracker;Z)V", at = @At("TAIL"))
-	private void caustica$endRtFrameStats(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+	@Inject(method = "render()V", at = @At("TAIL"))
+	private void caustica$endRtFrameStats(CallbackInfo ci) {
 		RtComposite.INSTANCE.endFrame();
 	}
 
-	@Inject(method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
-			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel(Lnet/minecraft/client/DeltaTracker;)V"))
-	private void caustica$beginWorldScale(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+	@Inject(method = "render()V",
+			at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel()V"))
+	private void caustica$beginWorldScale(CallbackInfo ci) {
 		WorldRenderScaler.INSTANCE.begin(this.mainRenderTarget);
 	}
 
-	// Redirect the held-item/hand render into the combined UI overlay. SDR and HDR then feed DLSS-FG the same
-	// shape: hudless excludes the screen-fixed hand, while pUI carries hand + screen effects + GUI overlays.
-	// try/finally guarantees the output overrides are cleared even if the hand render throws.
-	@WrapOperation(method = "renderLevel(Lnet/minecraft/client/DeltaTracker;)V",
-			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/renderer/GameRenderer;renderItemInHand(Lnet/minecraft/client/renderer/state/level/CameraRenderState;FLorg/joml/Matrix4fc;)V"))
-	private void caustica$redirectHandToOverlay(GameRenderer self, CameraRenderState cameraState, float deltaPartialTick,
-			Matrix4fc modelViewMatrix, Operation<Void> original) {
-		boolean redirect = RtUiOverlay.enabled();
-		if (redirect) {
-			RtUiOverlay.beginOutputRedirect(this.mainRenderTarget);
-		}
-		try {
-			original.call(self, cameraState, deltaPartialTick, modelViewMatrix);
-		} finally {
-			if (redirect) {
-				RtUiOverlay.endOutputRedirect();
-			}
-		}
+	@Inject(method = "render()V",
+			at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/fog/FogRenderer;endFrame()V",
+					shift = At.Shift.AFTER))
+	private void caustica$endWorldScale(CallbackInfo ci) {
+		WorldRenderScaler.INSTANCE.endSafetyNet(this.mainRenderTarget);
 	}
 
-	// Redirect the screen-effect flush (fire, underwater, view-blocking-block overlays submitted by
-	// ScreenEffectRenderer.submit) into the same combined UI overlay as the hand. This is the renderAllFeatures
-	// call in the "screenEffects" section of renderLevel — distinct from the one inside renderItemInHand.
-	// The spyglass scope and worn-pumpkin blur are drawn by the GUI/HUD instead, so they already reach the
-	// overlay via the GuiRenderer redirect.
-	@WrapOperation(method = "renderLevel(Lnet/minecraft/client/DeltaTracker;)V",
+	/**
+	 * Routes the whole 3D-HUD block (hand, screen effects, debug crosshair) into the shared overlay.
+	 * Render passes created while the redirect is active are retargeted by
+	 * {@link FrontendCommandEncoderMixin}; the overlay's depth was already cleared by beginOutputRedirect.
+	 */
+	@WrapOperation(method = "renderLevel()V",
 			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;renderAllFeatures(Lnet/minecraft/client/renderer/SubmitNodeStorage;)V"))
-	private void caustica$redirectScreenEffectsToOverlay(FeatureRenderDispatcher self, SubmitNodeStorage storage,
+					target = "Lnet/minecraft/client/renderer/GameRenderer;render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V"))
+	private void caustica$redirectHudToOverlay(GameRenderer self, CameraRenderState cameraState,
+			PlayerRenderState playerState, OptionsRenderState optionsState, boolean consistentDepthRequired,
 			Operation<Void> original) {
 		boolean redirect = RtUiOverlay.enabled();
 		if (redirect) {
 			RtUiOverlay.beginOutputRedirect(this.mainRenderTarget);
 		}
 		try {
-			original.call(self, storage);
+			original.call(self, cameraState, playerState, optionsState, consistentDepthRequired);
 		} finally {
 			if (redirect) {
 				RtUiOverlay.endOutputRedirect();
@@ -115,23 +99,13 @@ public abstract class GameRendererMixin {
 		}
 	}
 
-	// Safety net only: the primary end-of-window is caustica$endWorldScaleBeforeHand
-	// inside renderLevel. This catches any path where renderLevel bailed early
-	// (end() no-ops when the window is already closed).
-	@Inject(method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
-			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/renderer/fog/FogRenderer;endFrame()V",
-					shift = At.Shift.AFTER))
-	private void caustica$endWorldScale(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
-		WorldRenderScaler.INSTANCE.endSafetyNet(this.mainRenderTarget);
-	}
-
 	// Capture the frame's camera for the RT composite at the exact point the level projection is built
 	// (this projection already includes view bobbing, exactly as rendered). The RT path jitters the
 	// primary ray in the shader, so the projection matrix itself is left unmodified — we only read it.
-	@ModifyArg(method = "renderLevel(Lnet/minecraft/client/DeltaTracker;)V",
+	@ModifyArg(method = "renderLevel()V",
 			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/blaze3d/buffers/GpuBufferSlice;"),
+					target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;",
+					ordinal = 0),
 			index = 0)
 	private Matrix4f caustica$captureLevelProjection(Matrix4f projection) {
 		if (!VanillaRenderController.rtRuntimeWorkRequested()) {
@@ -145,18 +119,15 @@ public abstract class GameRendererMixin {
 		return projection;
 	}
 
-	// Primary end-of-window: right after the 3D-HUD projection is set and *before*
-	// vanilla's pre-hand depth clear. The world (incl. entity outline targets and
-	// translucency compositing) has fully rendered at low res by this point; the
-	// upscale runs here, then the hand, screen effects and 3D crosshair draw at
-	// native resolution on top — keeping the screen-fixed hand out of the FSR
-	// inputs entirely (camera-reprojection MVs would be exactly wrong for it).
-	@Inject(method = "renderLevel(Lnet/minecraft/client/DeltaTracker;)V",
+	// Primary end-of-window: right after the 3D-HUD projection is set and before the hand is drawn. The
+	// world has fully submitted by this point; composite the RT image, then fold RT world overlays into the
+	// shared transparent UI image before the hand, screen effects and GUI add their own layers.
+	@Inject(method = "render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V",
 			at = @At(value = "INVOKE",
-					target = "Lcom/mojang/blaze3d/systems/RenderSystem;setProjectionMatrix(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;Lcom/mojang/blaze3d/ProjectionType;)V",
-					ordinal = 1,
+					target = "Lcom/mojang/blaze3d/systems/RenderSystem;setProjectionMatrix(Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;Lcom/mojang/blaze3d/ProjectionType;)V",
 					shift = At.Shift.AFTER))
-	private void caustica$endWorldScaleBeforeHand(DeltaTracker deltaTracker, CallbackInfo ci) {
+	private void caustica$endWorldScaleBeforeHand(CameraRenderState cameraState, PlayerRenderState playerState,
+			OptionsRenderState optionsState, boolean consistentDepthRequired, CallbackInfo ci) {
 		WorldRenderScaler.INSTANCE.end(this.mainRenderTarget);
 		// Fold RT world overlays into the shared transparent UI image before hand/screen effects and the GUI
 		// add their own layers. RtUiOverlay then performs the single final blend to SDR/HDR.
@@ -170,18 +141,15 @@ public abstract class GameRendererMixin {
 		}
 	}
 
-	// Composite the redirected UI overlay back over the world once the GUI has fully rendered into it.
-	// Done here (not at GuiRenderer.draw TAIL) because that TAIL inject did not fire on in-game HUD frames;
-	// this INVOKE-after seam runs unconditionally once per frame in both gameplay and menus.
-	@Inject(method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
-			at = @At(value = "INVOKE",
-					target = "Lnet/minecraft/client/gui/render/GuiRenderer;render()V",
+	// Composite the redirected UI overlay back over the world once the GUI has drawn into it.
+	@Inject(method = "render()V",
+			at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/GuiRenderer;render()V",
 					shift = At.Shift.AFTER))
-	private void caustica$compositeUiOverlay(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+	private void caustica$compositeUiOverlay(CallbackInfo ci) {
 		// DLSS-FG quality: snapshot the main target before the combined UI overlay composites back below.
 		// Hand/screen effects, world overlays and GUI are carried by the optional DLSSG UI resource.
 		RtComposite.INSTANCE.captureFgHudless(this.mainRenderTarget);
-		dev.comfyfluffy.caustica.rt.RtUiOverlay.compositeIfUsed();
+		RtUiOverlay.compositeIfUsed();
 	}
 
 	@Shadow

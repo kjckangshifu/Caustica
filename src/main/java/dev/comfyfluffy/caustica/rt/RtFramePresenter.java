@@ -1,7 +1,7 @@
 package dev.comfyfluffy.caustica.rt;
 
-import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
-import com.mojang.blaze3d.vulkan.VulkanDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.rt.accel.RtImage;
@@ -17,6 +17,7 @@ import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
+import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkImageBlit;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -71,14 +72,40 @@ public final class RtFramePresenter {
     private int generatedFramesInWindow;
     private int interpOkInWindow;
     private int interpFallbackInWindow;
+    private PresentRate lastCompletedRate;
 
     private RtFramePresenter() {
+    }
+
+    /** Measured present rates for the current diagnostic window. */
+    public record PresentRate(double presentedFps, double renderedFps, double generatedFps) {
     }
 
     /** Whether FG extra-present should run this frame (enabled, available, in a world). */
     public boolean isActive() {
         return !failed && RtDlssFg.enabled() && RtDlssFg.INSTANCE.isAvailable()
                 && Minecraft.getInstance().level != null;
+    }
+
+    /**
+     * Rates over the current sampling window, counting every Vulkan present (rendered and generated).
+     * Returns {@code null} until the window contains enough samples to be meaningful.
+     */
+    public PresentRate presentRate() {
+        long start = logWindowStartNs;
+        if (start == 0L) {
+            return null;
+        }
+        long elapsed = System.nanoTime() - start;
+        if (elapsed < 100_000_000L) {
+            // A window rollover clears the counters. Hold the completed sample for the first few
+            // frames instead of dropping the F3 line, which would make it blink once per second.
+            return lastCompletedRate;
+        }
+        double seconds = elapsed / 1.0e9;
+        double rendered = realFramesInWindow / seconds;
+        double generated = generatedFramesInWindow / seconds;
+        return new PresentRate(rendered + generated, rendered, generated);
     }
 
     /**
@@ -149,7 +176,7 @@ public final class RtFramePresenter {
      * {@code submit()} has flushed — so the present semaphores are signaled — and before MC presents the real
      * frame, giving generated-then-real order).
      */
-    public void flushPendingPresents(long swapchain, VkQueue presentQueue) {
+    public void flushPendingPresents(VkDevice device, long swapchain, VkQueue presentQueue) {
         int presentedThisFrame = 0;
         if (!failed && pendingCount != 0) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -159,7 +186,7 @@ public final class RtFramePresenter {
                     present.swapchainCount(1);
                     present.pSwapchains(stack.longs(swapchain));
                     present.pImageIndices(stack.ints(pendingImageIndex[i]));
-                    KHRSwapchain.vkQueuePresentKHR(presentQueue, present);
+                    RtReflex.INSTANCE.present(device, presentQueue, swapchain, present, false);
                     presentedThisFrame++;
                 }
             } catch (Throwable t) {
@@ -169,18 +196,18 @@ public final class RtFramePresenter {
                 pendingCount = 0;
             }
         }
-        if (RtDlssFg.enabled()) {
-            logPresentRate(presentedThisFrame);
-        }
+        recordPresentRate(presentedThisFrame);
     }
 
     /**
-     * Debug diagnostic (2026-07-01): tracks real vs generated {@code vkQueuePresentKHR} calls per second,
-     * separate from MC's own fps counter — that counter only reflects simulated/rendered frames
-     * (blitFromTexture calls), so it would NOT show an increase from FG's extra presents even if the display
-     * is genuinely receiving more frames. Logged only when {@code caustica.rt.fg} is enabled.
+     * Tracks real vs generated {@code vkQueuePresentKHR} calls per second, separate from MC's own fps
+     * counter. Always updated so the F3 presented-frame readout reflects real presents while FG is disabled;
+     * the log line is emitted only when {@code caustica.rt.fg} is enabled.
      */
-    private void logPresentRate(int generatedThisFrame) {
+    private void recordPresentRate(int generatedThisFrame) {
+        // The current rendered frame's DLSSG evaluations used the previous ID. Advance once per real
+        // present; generated presents do not call this method and share the same backbuffer frame ID.
+        RtDlssFg.INSTANCE.advanceBackbufferFrameId();
         realFramesInWindow++;
         generatedFramesInWindow += generatedThisFrame;
         long now = System.nanoTime();
@@ -194,13 +221,20 @@ public final class RtFramePresenter {
         }
         double seconds = elapsed / 1.0e9;
         double realFps = realFramesInWindow / seconds;
-        double totalFps = (realFramesInWindow + generatedFramesInWindow) / seconds;
-        CausticaMod.LOGGER.info(
-                "[FG present-rate] real={} gen={} realFps={} totalPresentFps={} configuredMultiFrameCount={} "
-                        + "interpOk={} interpFallbackDuplicate={}",
-                realFramesInWindow, generatedFramesInWindow,
-                String.format("%.1f", realFps), String.format("%.1f", totalFps),
-                RtDlssFg.INSTANCE.effectiveMultiFrameCount(), interpOkInWindow, interpFallbackInWindow);
+        double generatedFps = generatedFramesInWindow / seconds;
+        lastCompletedRate = new PresentRate(realFps + generatedFps, realFps, generatedFps);
+        if (RtDlssFg.enabled()) {
+            if (realFramesInWindow >= 4 && isActive()) {
+                RtDlssFg.INSTANCE.updateDynamicMultiFrame(realFps, generatedFps);
+            }
+            double totalFps = realFps + generatedFps;
+            CausticaMod.LOGGER.info(
+                    "[FG present-rate] real={} gen={} realFps={} totalPresentFps={} configuredMultiFrameCount={} "
+                            + "interpOk={} interpFallbackDuplicate={}",
+                    realFramesInWindow, generatedFramesInWindow,
+                    String.format("%.1f", realFps), String.format("%.1f", totalFps),
+                    RtDlssFg.INSTANCE.effectiveMultiFrameCount(), interpOkInWindow, interpFallbackInWindow);
+        }
         logWindowStartNs = now;
         realFramesInWindow = 0;
         generatedFramesInWindow = 0;

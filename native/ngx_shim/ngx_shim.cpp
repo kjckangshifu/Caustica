@@ -513,7 +513,7 @@ NGX_SHIM_EXPORT unsigned int ngxshim_dlssg_multi_frame_count_max() {
 NGX_SHIM_EXPORT void* ngxshim_create_dlssg(VkCommandBuffer cmd,
                                            unsigned int width, unsigned int height,
                                            unsigned int renderWidth, unsigned int renderHeight,
-                                           int nativeBackbufferFormat) {
+                                           int nativeBackbufferFormat, int liteCandidateBlending) {
     NVSDK_NGX_Parameter* params = g_capabilityParams;
     if (!params) {
         g_lastResult = (int) NVSDK_NGX_Result_FAIL_NotInitialized;
@@ -538,6 +538,8 @@ NGX_SHIM_EXPORT void* ngxshim_create_dlssg(VkCommandBuffer cmd,
     // null), the algorithm just behaves like plain frame generation per the header's own docs
     // ("generate output frames using the HUDless and UI textures if present").
     NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 1);
+    NVSDK_NGX_Parameter_SetUI(params, NVSDK_NGX_DLSSG_Parameter_LiteCandidateBlendingEnabled,
+                              liteCandidateBlending ? 1u : 0u);
 
     NVSDK_NGX_Handle* handle = nullptr;
     NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cmd, 1, 1, &handle, params, &createParams);
@@ -557,8 +559,9 @@ NGX_SHIM_EXPORT void* ngxshim_create_dlssg(VkCommandBuffer cmd,
 // multiFrameCount) into outputInterp from the final backbuffer + hardware depth + motion vectors. Optional
 // resources (hudless, ui, outputReal) are skipped when their view handle is 0. Matrices are 16-float
 // row-major (NGX left-multiply convention) and MUST be jitter-free; pass null to leave a matrix zeroed.
-// depthInverted/colorBuffersHDR/cameraMotionIncluded/reset are 0/1 flags. Each call generates ONE frame;
-// the caller presents generated frame(s) then the real frame with its own pacing.
+// depthInverted/colorBuffersHDR/cameraMotionIncluded/reset are 0/1 flags. backbufferFrameId increments
+// once per fully rendered backbuffer frame (not per generated frame) and is passed to the shared NGX
+// parameter map. Each call generates ONE frame; the caller presents generated frame(s) then the real frame.
 NGX_SHIM_EXPORT int ngxshim_evaluate_dlssg(VkCommandBuffer cmd, void* feature,
                                            VkImageView backbufferView, VkImage backbufferImage, int backbufferFormat,
                                            VkImageView depthView, VkImage depthImage, int depthFormat,
@@ -570,6 +573,8 @@ NGX_SHIM_EXPORT int ngxshim_evaluate_dlssg(VkCommandBuffer cmd, void* feature,
                                            unsigned int width, unsigned int height,
                                            unsigned int mvecDepthWidth, unsigned int mvecDepthHeight,
                                            unsigned int multiFrameCount, unsigned int multiFrameIndex,
+                                           unsigned long long backbufferFrameId,
+                                           unsigned int evalFlags, int fullscreenMode, float targetFrameRate,
                                            float mvecScaleX, float mvecScaleY,
                                            int depthInverted, int colorBuffersHDR, int cameraMotionIncluded, int reset,
                                            float* cameraViewToClip, float* clipToCameraView,
@@ -615,6 +620,10 @@ NGX_SHIM_EXPORT int ngxshim_evaluate_dlssg(VkCommandBuffer cmd, void* feature,
     if (clipToPrevClip) std::memcpy(opt.clipToPrevClip, clipToPrevClip, sizeof(opt.clipToPrevClip));
     if (prevClipToClip) std::memcpy(opt.prevClipToClip, prevClipToClip, sizeof(opt.prevClipToClip));
 
+    NVSDK_NGX_Parameter_SetULL(f->params, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, backbufferFrameId);
+    NVSDK_NGX_Parameter_SetUI(f->params, NVSDK_NGX_DLSSG_Parameter_EvalFlags, evalFlags);
+    NVSDK_NGX_Parameter_SetUI(f->params, NVSDK_NGX_DLSSG_Parameter_FullscreenMode, (unsigned int) fullscreenMode);
+    NVSDK_NGX_Parameter_SetF(f->params, NVSDK_NGX_DLSSG_Parameter_TargetFrameRate, targetFrameRate);
     NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cmd, f->handle, f->params, &eval, &opt);
     g_lastResult = (int) r;
     return (int) r;

@@ -56,7 +56,7 @@ public struct WorldPush {
     public uint     flags;            // bit0 submerged, bit4 waves
     public uint     maxBounces;
     // ---- Sky state. Only what the CPU alone can know: Minecraft's four eased celestial angles (the
-    // 26.2 timeline drives them through a cubic-bezier ease and a datapack may replace the track, so
+    // The timeline drives them through a cubic-bezier ease and a datapack may replace the track, so
     // they are read from the attribute probe rather than re-derived from the tick), its star brightness,
     // the moon phase, and the look package's immutable constants. Every direction, colour, level and
     // transmittance is derived in sky.slang from these — no atmosphere maths runs on the CPU any more.

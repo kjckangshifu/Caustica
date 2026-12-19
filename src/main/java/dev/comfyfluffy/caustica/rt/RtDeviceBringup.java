@@ -1,9 +1,9 @@
 package dev.comfyfluffy.caustica.rt;
 
-import com.mojang.blaze3d.vulkan.VulkanBackend;
-import com.mojang.blaze3d.vulkan.VulkanPhysicalDevice;
-import com.mojang.blaze3d.vulkan.init.VulkanFeature;
-import com.mojang.blaze3d.vulkan.init.VulkanPNextStruct;
+import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
+import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
+import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
 import org.lwjgl.system.MemoryStack;
@@ -22,43 +22,30 @@ import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPipelinePropertiesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT;
-import org.lwjgl.vulkan.VkPhysicalDeviceFeatures;
-import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 import org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapPropertiesEXT;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
-import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
-
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
-import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
 import static org.lwjgl.vulkan.KHRDeferredHostOperations.VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
-import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME;
-import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
 import static org.lwjgl.vulkan.KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME;
-import static org.lwjgl.vulkan.KHRRayQuery.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
 import static org.lwjgl.vulkan.EXTOpacityMicromap.VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME;
-import static org.lwjgl.vulkan.EXTOpacityMicromap.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT;
-import static org.lwjgl.vulkan.EXTOpacityMicromap.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
 import static org.lwjgl.vulkan.NVLowLatency2.VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME;
-import static org.lwjgl.vulkan.KHRPresentId.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
 import static org.lwjgl.vulkan.EXTRayTracingInvocationReorder.VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
-import static org.lwjgl.vulkan.EXTRayTracingInvocationReorder.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT;
 
 /**
  * RT device bring-up. Enables the hardware ray-tracing device extensions and their
  * feature structs on vanilla's Blaze3D device at {@code vkCreateDevice} time.
  *
- * <p>Vanilla assembles a {@code VkPhysicalDeviceFeatures2} pNext chain from the
- * {@code Set<VulkanFeature>} (arg2) via {@code VulkanFeature.set} →
+ * <p>Renderpearl assembles a {@code VkPhysicalDeviceFeatures2} pNext chain from the
+ * {@code Set<VulkanFeature>} in the {@code FeatureSet} via {@code VulkanFeature.set} →
  * {@code findOrCreateStructInPNextChain} (dedup by sType), so {@code bufferDeviceAddress}
  * merges into the existing {@code VkPhysicalDeviceVulkan12Features} struct and the two
  * KHR structs are created fresh. BDA / descriptor-indexing / SPIR-V 1.4 are core on the
@@ -115,7 +102,7 @@ public final class RtDeviceBringup {
     private static volatile boolean rtRequested;
     private static volatile SerBackend serBackend = SerBackend.NONE;
     private static volatile boolean ommEnabled; // VK_EXT_opacity_micromap actually enabled on the device
-    private static volatile boolean reflexEnabled; // VK_NV_low_latency2 actually enabled on the device
+    private static volatile boolean reflexEnabled; // VK_NV_low_latency2 is available on the device (user toggle is separate)
     private static volatile boolean presentIdEnabled; // VK_KHR_present_id actually enabled on the device
     private static volatile boolean wideLinesEnabled; // VkPhysicalDeviceFeatures.wideLines actually enabled
     private static volatile float maxLineWidth = 1.0f; // device's lineWidthRange[1]; 1.0 unless wideLinesEnabled
@@ -125,65 +112,49 @@ public final class RtDeviceBringup {
     private static volatile int computeQueueIndex = -1;
     private static boolean loggedUnavailable;
 
-    private static final VulkanPNextStruct AS_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
-            VkPhysicalDeviceAccelerationStructureFeaturesKHR.SIZEOF);
-    private static final VulkanPNextStruct RT_PIPELINE_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
-            VkPhysicalDeviceRayTracingPipelineFeaturesKHR.SIZEOF);
-    private static final VulkanPNextStruct POSITION_FETCH_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
-            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.SIZEOF);
-    private static final VulkanPNextStruct RAY_QUERY_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
-            VkPhysicalDeviceRayQueryFeaturesKHR.SIZEOF);
-    private static final VulkanPNextStruct SER_EXT_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT,
-            VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT.SIZEOF);
-    private static final VulkanPNextStruct OMM_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT,
-            VkPhysicalDeviceOpacityMicromapFeaturesEXT.SIZEOF);
-    private static final VulkanPNextStruct PRESENT_ID_FEATURES_STRUCT = new VulkanPNextStruct(
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
-            VkPhysicalDevicePresentIdFeaturesKHR.SIZEOF);
+    private static final VulkanPNextStruct AS_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceAccelerationStructureFeaturesKHR.class);
+    private static final VulkanPNextStruct RT_PIPELINE_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceRayTracingPipelineFeaturesKHR.class);
+    private static final VulkanPNextStruct POSITION_FETCH_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.class);
+    private static final VulkanPNextStruct RAY_QUERY_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceRayQueryFeaturesKHR.class);
+    private static final VulkanPNextStruct SER_EXT_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT.class);
+    private static final VulkanPNextStruct OMM_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceOpacityMicromapFeaturesEXT.class);
+    private static final VulkanPNextStruct PRESENT_ID_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDevicePresentIdFeaturesKHR.class);
 
-    private static final VulkanFeature BUFFER_DEVICE_ADDRESS_FEATURE = new VulkanFeature(
-            VulkanBackend.VK12_FEATURES_STRUCT, "bufferDeviceAddress",
-            VkPhysicalDeviceVulkan12Features.BUFFERDEVICEADDRESS);
-    private static final VulkanFeature RUNTIME_DESCRIPTOR_ARRAY_FEATURE = new VulkanFeature(
-            VulkanBackend.VK12_FEATURES_STRUCT, "runtimeDescriptorArray",
-            VkPhysicalDeviceVulkan12Features.RUNTIMEDESCRIPTORARRAY);
-    private static final VulkanFeature SAMPLED_IMAGE_NON_UNIFORM_FEATURE = new VulkanFeature(
-            VulkanBackend.VK12_FEATURES_STRUCT, "shaderSampledImageArrayNonUniformIndexing",
-            VkPhysicalDeviceVulkan12Features.SHADERSAMPLEDIMAGEARRAYNONUNIFORMINDEXING);
-    private static final VulkanFeature DESCRIPTOR_PARTIALLY_BOUND_FEATURE = new VulkanFeature(
-            VulkanBackend.VK12_FEATURES_STRUCT, "descriptorBindingPartiallyBound",
-            VkPhysicalDeviceVulkan12Features.DESCRIPTORBINDINGPARTIALLYBOUND);
-    private static final VulkanFeature SAMPLED_IMAGE_UPDATE_AFTER_BIND_FEATURE = new VulkanFeature(
-            VulkanBackend.VK12_FEATURES_STRUCT, "descriptorBindingSampledImageUpdateAfterBind",
-            VkPhysicalDeviceVulkan12Features.DESCRIPTORBINDINGSAMPLEDIMAGEUPDATEAFTERBIND);
-    private static final VulkanFeature SHADER_INT64_FEATURE = new VulkanFeature(
-            VulkanBackend.VK10_FEATURES_STRUCT, "shaderInt64", VkPhysicalDeviceFeatures.SHADERINT64);
-    private static final VulkanFeature ACCELERATION_STRUCTURE_FEATURE = new VulkanFeature(
-            AS_FEATURES_STRUCT, "accelerationStructure",
-            VkPhysicalDeviceAccelerationStructureFeaturesKHR.ACCELERATIONSTRUCTURE);
-    private static final VulkanFeature RAY_TRACING_PIPELINE_FEATURE = new VulkanFeature(
-            RT_PIPELINE_FEATURES_STRUCT, "rayTracingPipeline",
-            VkPhysicalDeviceRayTracingPipelineFeaturesKHR.RAYTRACINGPIPELINE);
-    private static final VulkanFeature POSITION_FETCH_FEATURE = new VulkanFeature(
-            POSITION_FETCH_FEATURES_STRUCT, "rayTracingPositionFetch",
-            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR.RAYTRACINGPOSITIONFETCH);
-    private static final VulkanFeature RAY_QUERY_FEATURE = new VulkanFeature(
-            RAY_QUERY_FEATURES_STRUCT, "rayQuery", VkPhysicalDeviceRayQueryFeaturesKHR.RAYQUERY);
-    private static final VulkanFeature SER_EXT_FEATURE = new VulkanFeature(
-            SER_EXT_FEATURES_STRUCT, "rayTracingInvocationReorder(EXT)",
-            VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT.RAYTRACINGINVOCATIONREORDER);
-    private static final VulkanFeature OMM_FEATURE = new VulkanFeature(
-            OMM_FEATURES_STRUCT, "micromap", VkPhysicalDeviceOpacityMicromapFeaturesEXT.MICROMAP);
-    private static final VulkanFeature PRESENT_ID_FEATURE = new VulkanFeature(
-            PRESENT_ID_FEATURES_STRUCT, "presentId", VkPhysicalDevicePresentIdFeaturesKHR.PRESENTID);
-    private static final VulkanFeature WIDE_LINES_FEATURE = new VulkanFeature(
-            VulkanBackend.VK10_FEATURES_STRUCT, "wideLines", VkPhysicalDeviceFeatures.WIDELINES);
+    private static final VulkanFeature BUFFER_DEVICE_ADDRESS_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "bufferDeviceAddress");
+    private static final VulkanFeature RUNTIME_DESCRIPTOR_ARRAY_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "runtimeDescriptorArray");
+    private static final VulkanFeature SAMPLED_IMAGE_NON_UNIFORM_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "shaderSampledImageArrayNonUniformIndexing");
+    private static final VulkanFeature DESCRIPTOR_PARTIALLY_BOUND_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "descriptorBindingPartiallyBound");
+    private static final VulkanFeature SAMPLED_IMAGE_UPDATE_AFTER_BIND_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "descriptorBindingSampledImageUpdateAfterBind");
+    private static final VulkanFeature SHADER_INT64_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderInt64");
+    private static final VulkanFeature ACCELERATION_STRUCTURE_FEATURE =
+            new VulkanFeature(AS_FEATURES_STRUCT, "accelerationStructure");
+    private static final VulkanFeature RAY_TRACING_PIPELINE_FEATURE =
+            new VulkanFeature(RT_PIPELINE_FEATURES_STRUCT, "rayTracingPipeline");
+    private static final VulkanFeature POSITION_FETCH_FEATURE =
+            new VulkanFeature(POSITION_FETCH_FEATURES_STRUCT, "rayTracingPositionFetch");
+    private static final VulkanFeature RAY_QUERY_FEATURE =
+            new VulkanFeature(RAY_QUERY_FEATURES_STRUCT, "rayQuery");
+    private static final VulkanFeature SER_EXT_FEATURE =
+            new VulkanFeature(SER_EXT_FEATURES_STRUCT, "rayTracingInvocationReorder");
+    private static final VulkanFeature OMM_FEATURE =
+            new VulkanFeature(OMM_FEATURES_STRUCT, "micromap");
+    private static final VulkanFeature PRESENT_ID_FEATURE =
+            new VulkanFeature(PRESENT_ID_FEATURES_STRUCT, "presentId");
+    private static final VulkanFeature WIDE_LINES_FEATURE =
+            new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "wideLines");
 
     private static final List<VulkanFeature> REQUIRED_RT_FEATURES = List.of(
             BUFFER_DEVICE_ADDRESS_FEATURE,
@@ -248,7 +219,7 @@ public final class RtDeviceBringup {
         return ommEnabled;
     }
 
-    /** True if {@code VK_NV_low_latency2} (Reflex) was enabled on the device (gate on + device support). */
+    /** True if {@code VK_NV_low_latency2} (Reflex) is available and enabled on the device; the user toggle is separate. */
     public static boolean reflexEnabled() {
         return reflexEnabled;
     }
@@ -414,7 +385,7 @@ public final class RtDeviceBringup {
         if (support.omm) {
             supported.add(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
         }
-        if (reflexRequested() && physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+    if (physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
             supported.add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
             if (support.presentId) {
                 supported.add(VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -425,10 +396,6 @@ public final class RtDeviceBringup {
 
     private static boolean ommRequested() {
         return CausticaConfig.Rt.Omm.ENABLED.value();
-    }
-
-    private static boolean reflexRequested() {
-        return CausticaConfig.Rt.Reflex.ENABLED.value();
     }
 
     /** Query every feature boolean Caustica might enable in one complete Features2 chain. */
@@ -450,8 +417,7 @@ public final class RtDeviceBringup {
             if (queryOmm) {
                 OMM_FEATURE.struct().findOrCreateStructInPNextChain(available, stack);
             }
-            boolean queryPresentId = reflexRequested()
-                    && physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)
+            boolean queryPresentId = physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)
                     && physicalDevice.hasDeviceExtension(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             if (queryPresentId) {
                 PRESENT_ID_FEATURE.struct().findOrCreateStructInPNextChain(available, stack);
@@ -485,7 +451,7 @@ public final class RtDeviceBringup {
     }
 
     /** Standalone path: add RT extension names to the (mutable) arg0 list. */
-    public static void addExtensions(List<String> augmentedExtensions, VulkanPhysicalDevice physicalDevice) {
+    public static void addExtensions(Set<String> augmentedExtensions, VulkanPhysicalDevice physicalDevice) {
         if (!enabledByProperty() || firstUnsupportedExtension(physicalDevice) != null) {
             return;
         }
@@ -509,9 +475,9 @@ public final class RtDeviceBringup {
         }
     }
 
-    /** Add the RT VulkanFeatures to arg2 after the matching extension names have been requested. */
+    /** Add the RT VulkanFeatures after their matching extension names have been requested. */
     @SuppressWarnings("unchecked")
-    public static void addFeatures(Args args, VulkanPhysicalDevice physicalDevice) {
+    public static void addFeatures(Set<VulkanFeature> features, VulkanPhysicalDevice physicalDevice) {
         if (!enabledByProperty()) {
             return;
         }
@@ -542,7 +508,6 @@ public final class RtDeviceBringup {
             return;
         }
 
-        Set<VulkanFeature> features = new HashSet<>((Set<VulkanFeature>) args.get(2));
         // Core features merge into vanilla's VK10/VK12 structs; extension features create their matching
         // pNext structs. Every boolean here was verified by queryFeatureSupport above.
         features.addAll(REQUIRED_RT_FEATURES);
@@ -582,7 +547,8 @@ public final class RtDeviceBringup {
         }
 
         // Optional: NVIDIA Reflex (VK_NV_low_latency2). Function-only extension, no feature struct to add.
-        reflexEnabled = reflexRequested() && physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+        // Enable it whenever the device supports it so the user-facing toggle can change at runtime.
+        reflexEnabled = physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 
         // Optional: VK_KHR_present_id (presentID<->present correlation for Reflex markers). Its absence must
         // not disable Reflex sleep/pacing itself — only marker correlation degrades.
@@ -590,8 +556,6 @@ public final class RtDeviceBringup {
         if (presentIdEnabled) {
             features.add(PRESENT_ID_FEATURE);
         }
-
-        args.set(2, features);
 
         rtRequested = true;
         serBackend = support.serBackend;

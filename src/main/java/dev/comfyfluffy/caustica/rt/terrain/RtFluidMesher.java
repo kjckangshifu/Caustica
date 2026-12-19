@@ -1,13 +1,14 @@
 package dev.comfyfluffy.caustica.rt.terrain;
 
-import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.FluidModel;
 import net.minecraft.client.renderer.block.FluidRenderer;
 import net.minecraft.client.renderer.block.FluidStateModelSet;
-import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
@@ -17,10 +18,11 @@ import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
+import org.joml.Vector3f;
 
 /**
  * Custom fluid mesher used in place of vanilla {@link FluidRenderer} for every fluid in the RT terrain
- * pipeline. Adapted from {@code FluidRenderer.tesselate} (26.2), keeping its corner-height averaging
+ * pipeline. Derived from {@code FluidRenderer.tesselate}, keeping its corner-height averaging
  * and flow-direction UVs, but fixing three habits that are invisible in a backface-culled rasterizer
  * and actively wrong once every emitted triangle is a real path-traced dielectric interface:
  *
@@ -53,16 +55,15 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * </ul>
  *
  * Per-vertex cardinal lighting and the leaves/glass overlay sprite are also dropped: {@link RtTerrain}'s
- * {@code FluidCapture} never reads the light/overlay/normal fields {@link FluidRenderer.Output}'s
- * {@code VertexConsumer} is handed (it computes its own geometric normal and derives the water tint by
- * averaging the raw per-vertex colour), so there is nothing downstream to feed them for.
+ * {@code FluidCapture} reads only positions, packed atlas UVs and tint from each emitted {@link BakedQuad}
+ * (it computes its own geometric normal and derives the water tint from the tint colour).
  */
 final class RtFluidMesher {
     private RtFluidMesher() {
     }
 
     private static boolean isNeighborSameFluid(FluidState fluidState, FluidState neighborFluidState) {
-        return neighborFluidState.getType().isSame(fluidState.getType());
+        return neighborFluidState.getType() == fluidState.getType();
     }
 
     /** Unchanged from vanilla: does THIS cell's own block state (a waterlogged partial block sharing
@@ -127,7 +128,6 @@ final class RtFluidMesher {
         }
 
         FluidModel model = fluidModels.get(fluidState);
-        var builder = output.getBuilder(model.layer());
         BlockTintSource tintSource = model.tintSource();
         int tintColor = tintSource != null ? tintSource.colorInWorld(blockState, level, pos) : -1;
         Fluid type = fluidState.getType();
@@ -191,7 +191,7 @@ final class RtFluidMesher {
                 v11 = flowingSprite.getV(0.5F + (-c - s));
             }
 
-            addFace(builder,
+            addFace(output, model.layer(),
                     x + 0.0F, y + heightNorthWest, z + 0.0F, u00, v00,
                     x + 0.0F, y + heightSouthWest, z + 1.0F, u01, v01,
                     x + 1.0F, y + heightSouthEast, z + 1.0F, u10, v10,
@@ -205,7 +205,7 @@ final class RtFluidMesher {
             float u1 = stillSprite.getU1();
             float v0 = stillSprite.getV0();
             float v1 = stillSprite.getV1();
-            addFace(builder,
+            addFace(output, model.layer(),
                     x, y, z, u0, v0,
                     x + 1.0F, y, z, u1, v0,
                     x + 1.0F, y, z + 1.0F, u1, v1,
@@ -278,7 +278,7 @@ final class RtFluidMesher {
                 float v01 = sprite.getV((1.0F - hh0) * 0.5F);
                 float v02 = sprite.getV((1.0F - hh1) * 0.5F);
                 float v1 = sprite.getV(0.5F);
-                addFace(builder,
+                addFace(output, model.layer(),
                         x0, y + hh0, z0, u0, v01,
                         x1, y + hh1, z1, u1, v02,
                         x1, y, z1, u1, v1,
@@ -288,23 +288,19 @@ final class RtFluidMesher {
         }
     }
 
-    private static void addFace(VertexConsumer builder,
+    private static void addFace(FluidRenderer.Output output, ChunkSectionLayer layer,
                                 float x0, float y0, float z0, float u0, float v0,
                                 float x1, float y1, float z1, float u1, float v1,
                                 float x2, float y2, float z2, float u2, float v2,
                                 float x3, float y3, float z3, float u3, float v3,
                                 int color) {
-        vertex(builder, x0, y0, z0, color, u0, v0);
-        vertex(builder, x1, y1, z1, color, u1, v1);
-        vertex(builder, x2, y2, z2, color, u2, v2);
-        vertex(builder, x3, y3, z3, color, u3, v3);
-    }
-
-    private static void vertex(VertexConsumer builder,
-                               float x, float y, float z, int color, float u, float v) {
-        // light/overlay/normal are unused by RtTerrain.FluidCapture (it computes its own geometric
-        // normal and never reads light/overlay), so these are placeholders, not vanilla's real values.
-        builder.addVertex(x, y, z, color, u, v, OverlayTexture.NO_OVERLAY, 0, 0.0F, 1.0F, 0.0F);
+        BakedQuad quad = new BakedQuad(
+                new Vector3f(x0, y0, z0), new Vector3f(x1, y1, z1),
+                new Vector3f(x2, y2, z2), new Vector3f(x3, y3, z3),
+                UVPair.pack(u0, v0), UVPair.pack(u1, v1),
+                UVPair.pack(u2, v2), UVPair.pack(u3, v3),
+                null, null);
+        output.put(layer, 0f, 0f, 0f, quad, color, 0, 0);
     }
 
     private static float calculateAverageHeight(BlockAndTintGetter level, Fluid type, float heightSelf,
@@ -349,12 +345,12 @@ final class RtFluidMesher {
      *  or glass-like ceiling — see the class doc's third bullet. */
     private static float getHeight(BlockAndTintGetter level, Fluid fluidType, BlockPos pos, BlockState state,
                                    FluidState fluidState) {
-        if (!fluidType.isSame(fluidState.getType())) {
+        if (fluidType != fluidState.getType()) {
             return !state.isSolid() ? 0.0F : -1.0F;
         }
         BlockPos abovePos = pos.above();
         BlockState aboveState = level.getBlockState(abovePos);
-        if (fluidType.isSame(aboveState.getFluidState().getType())) {
+        if (fluidType == aboveState.getFluidState().getType()) {
             return 1.0F;
         }
         if (neighborOccludesFace(level, abovePos, aboveState, Direction.UP, 1.0F)) {

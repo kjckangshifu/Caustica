@@ -1,6 +1,6 @@
 # Caustica
 
-Caustica is an experimental ray-traced renderer for Minecraft 26.2's Vulkan backend.
+Caustica is an experimental ray-traced renderer for Minecraft 26.4.1's Vulkan backend.
 It replaces the vanilla world view with hardware ray tracing and NVIDIA DLSS
 features while keeping Minecraft's familiar UI and gameplay intact.
 
@@ -19,8 +19,10 @@ changes while the renderer is being built.
 ## Features
 
 - Vulkan hardware path-traced world rendering
-- DLSS Ray Reconstruction support
-- DLSS Frame Generation support (experimental)
+- DLSS Ray Reconstruction with selectable quality and render presets
+- DLSS Frame Generation support (experimental), including Dynamic Multi Frame Generation
+- DLSS Super Resolution fallback when Ray Reconstruction is unavailable or disabled
+- NVIDIA Reflex low-latency support
 - HDR output
 - Dynamic entity rendering in the ray-traced scene
 - LabPBR-style material support
@@ -37,7 +39,7 @@ changes while the renderer is being built.
 
 ## Installation
 
-1. Install Fabric Loader for Minecraft `26.2`.
+1. Install Fabric Loader for Minecraft `26.4.1`.
 2. Install Fabric API.
 3. Put the Caustica jar in your Minecraft `mods` folder.
 4. Launch the game with the Vulkan graphics backend.
@@ -46,16 +48,49 @@ changes while the renderer is being built.
 ## Usage Notes
 
 - Caustica is client-side only.
-- DLSS Ray Reconstruction and Frame Generation require supported NVIDIA
-  hardware and drivers.
+- DLSS Ray Reconstruction, DLSS Super Resolution, Frame Generation, and Reflex
+  require supported NVIDIA hardware and drivers. Frame Generation, Reflex, and
+  HDR controls are shown only when the current device or swapchain reports support.
+- Runtime options are in Video Settings in the Caustica / ray-tracing section.
+  Advanced settings are in `config/caustica.toml` in the game instance directory
+  and can also be overridden with `-Dcaustica.*` system properties.
+- **DLSS Quality** selects Ultra Performance, Performance, Balanced, Quality, or
+  DLAA. **DLSS-RR Preset** selects Default, Preset D, Preset E, or Preset F;
+  Default lets the DLSS runtime choose its own preset. While RR is active,
+  changing either setting rebuilds the Ray Reconstruction feature, so a brief
+  hitch is expected.
+- **DLSS Frame Generation** is experimental. When it is enabled, **Frame
+  Generation Multiplier** offers Dynamic MFG and the fixed 2x–6x choices supported
+  by the driver. Dynamic MFG automatically targets the display refresh rate. The
+  multiplier control is disabled while Frame Generation is off; changing the
+  multiplier reconfigures the swapchain for the new image budget, so a brief hitch
+  is expected.
+- **DLSS-SR fallback:** if Ray Reconstruction is disabled
+  (`dlss-rr.enabled = false`) or fails, Caustica uses DLSS Super Resolution to
+  upscale the path-traced image. It uses the selected DLSS Quality mode, but not
+  the DLSS-RR Preset. If DLSS-SR is also unavailable, tracing runs at display
+  resolution and the result is linearly upscaled. The SR path has no ray
+  reconstruction denoiser, so it is noisier than the RR path.
+- **Lite Candidate Blending** is an advanced DLSS-G option, off by default. Set
+  `lite-candidate-blending = true` under `[frame-generation]` in
+  `config/caustica.toml` to trade generated-frame quality for lower cost.
+  Manual configuration edits require a restart.
+- **NVIDIA Reflex**, **Reflex Low Latency Boost**, and **Reflex Frame Limit** are
+  available when the device supports Reflex. Reflex integration includes the
+  generated frames presented by DLSS Frame Generation.
+- With Frame Generation active, the F3 frame-rate line shows the real and
+  generated portions of the displayed frame rate, the MFG mode, and the active
+  DLSS, HDR, and Reflex features.
 - On Linux if Minecraft crashes on startup with stack overflow errors, try adding `-Xss2M` to the Java args to increase the stack size.
 - Use Java args to improve performance. Minecraft Launcher default:
   `-XX:+UseCompactObjectHeaders -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:+UseZGC`
-- Frame Generation is experimental and needs to be enabled by modifying the configuration file.
 - HDR output requires an HDR swapchain and a correctly configured HDR display.
-- When HDR is enabled on Linux, Caustica selects GLFW's native Wayland backend automatically. X11/XWayland surfaces generally do not expose the required HDR10/PQ format.
+- On Linux, run the game in a native Wayland session and select SDL's Wayland video driver when needed. X11/XWayland surfaces generally do not expose the required HDR10/PQ format.
 - If Minecraft falls back to OpenGL after a crash, re-enable the Vulkan backend
   before using Caustica again.
+- When ray tracing is enabled, Caustica uses the Vulkan presentation surface;
+  Minecraft's "Prefer DXGI Present" option is bypassed because HDR, Frame
+  Generation and Reflex are integrated with that presentation path.
 
 ## Compatibility
 

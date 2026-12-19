@@ -1,14 +1,13 @@
 package dev.comfyfluffy.caustica.mixin;
 
 import com.llamalad7.mixinextras.sugar.Local;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.mojang.blaze3d.shaders.GpuDebugOptions;
-import com.mojang.blaze3d.shaders.ShaderSource;
-import com.mojang.blaze3d.systems.GpuDevice;
-import com.mojang.blaze3d.vulkan.VulkanBackend;
-import com.mojang.blaze3d.vulkan.VulkanPhysicalDevice;
-import com.mojang.blaze3d.vulkan.init.VulkanFeature;
+import com.mojang.renderpearl.api.device.GpuDebugOptions;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanBackend;
+import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
+import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
+import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
+import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtHdr;
@@ -17,9 +16,8 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkDeviceCreateInfo;
-import org.lwjgl.vulkan.VkPhysicalDeviceFeatures;
+import org.lwjgl.vulkan.VkPhysicalDeviceDynamicRenderingFeatures;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
-import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -27,35 +25,32 @@ import org.spongepowered.asm.mixin.injection.ModifyArgs;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 
-import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 /**
- * Vulkan device-negotiation hook: adds the device extensions the Caustica runtime needs to the extension
- * list vanilla enables at vkCreateDevice time.
+ * Adds Caustica's device extensions and features to the {@link FeatureSet} Renderpearl passes to
+ * {@code VulkanBackend.createDevice}. The backend builds the Vulkan feature pNext chain from this set;
+ * adding a feature here enables it in the same {@code vkCreateDevice} call that creates Minecraft's
+ * graphics device.
  *
- * <p>FFX resolves vkGetImageMemoryRequirements2KHR etc. through
- * vkGetDeviceProcAddr using the KHR-suffixed extension names; per Vulkan spec
- * that returns NULL unless the corresponding extension was enabled — even
- * though the functionality is core since 1.1 — and FFX then calls the NULL
- * pointer (verified: crash at amd_fidelityfx_vk.dll+0x1e5b0 building
- * VkMemoryRequirements2). Enabling the alias extensions is a behavioral no-op
- * for the rest of the engine.
+ * <p>FFX resolves {@code vkGetImageMemoryRequirements2KHR} and related entry points through their
+ * KHR-suffixed extension names. Per Vulkan, those return NULL unless the corresponding extension was
+ * enabled, even though the functionality is core since 1.1.
  */
 @Mixin(VulkanBackend.class)
 public abstract class VulkanBackendMixin {
 	private static final VulkanFeature STORAGE_IMAGE_WRITE_WITHOUT_FORMAT =
-			new VulkanFeature(VulkanBackend.VK10_FEATURES_STRUCT, "shaderStorageImageWriteWithoutFormat",
-					VkPhysicalDeviceFeatures.SHADERSTORAGEIMAGEWRITEWITHOUTFORMAT);
+			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageWriteWithoutFormat");
 	private static final List<VulkanFeature> SDK_SHADER_FEATURES = List.of(
 			STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
-			new VulkanFeature(VulkanBackend.VK10_FEATURES_STRUCT, "shaderInt16", VkPhysicalDeviceFeatures.SHADERINT16),
-			new VulkanFeature(VulkanBackend.VK12_FEATURES_STRUCT, "shaderFloat16", VkPhysicalDeviceVulkan12Features.SHADERFLOAT16));
+			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderInt16"),
+			new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "shaderFloat16"));
 
 	private static final List<String> CAUSTICA_WANTED_EXTENSIONS = List.of(
+			// Caustica's raster world-overlay pass records with dynamic rendering directly.
+			"VK_KHR_dynamic_rendering",
 			// FFX (FSR)
 			"VK_KHR_get_memory_requirements2",
 			"VK_KHR_dedicated_allocation",
@@ -63,77 +58,64 @@ public abstract class VulkanBackendMixin {
 			// extension VK_KHR_get_physical_device_properties2 needs an instance hook;
 			// DLSS relies on it being core/enabled at instance level.)
 			"VK_NVX_binary_import",
-			"VK_NVX_image_view_handle",
-			"VK_KHR_push_descriptor");
+			"VK_NVX_image_view_handle");
+
+	private static final VulkanFeature DYNAMIC_RENDERING_FEATURE = new VulkanFeature(
+			new com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct(
+					VkPhysicalDeviceDynamicRenderingFeatures.class),
+			"dynamicRendering");
 
 	private static final Set<String> loggedMissingSdkFeatures = new HashSet<>();
 
-	/** NVIDIA advertises AMD markers too, but its native diagnostic checkpoints contain better fault context. */
-	@WrapOperation(
-			method = "createDevice(JLcom/mojang/blaze3d/shaders/ShaderSource;Lcom/mojang/blaze3d/shaders/GpuDebugOptions;Ljava/lang/Runnable;)Lcom/mojang/blaze3d/systems/GpuDevice;",
-			at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanPhysicalDevice;hasDeviceExtension(Ljava/lang/String;)Z"))
-	private boolean caustica$preferNvidiaCheckpoints(VulkanPhysicalDevice physicalDevice, String extension,
-			Operation<Boolean> original) {
-		if ("VK_AMD_buffer_marker".equals(extension)
-				&& "NVIDIA".equals(physicalDevice.vendorName())
-				&& physicalDevice.hasDeviceExtension("VK_NV_device_diagnostic_checkpoints")) {
-			return false;
-		}
-		return original.call(physicalDevice, extension);
-	}
-
 	@ModifyArgs(
-			method = "createDevice(JLcom/mojang/blaze3d/shaders/ShaderSource;Lcom/mojang/blaze3d/shaders/GpuDebugOptions;Ljava/lang/Runnable;)Lcom/mojang/blaze3d/systems/GpuDevice;",
-			at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanBackend;createDevice(Ljava/util/Collection;Lcom/mojang/blaze3d/vulkan/VulkanPhysicalDevice;Ljava/util/Set;)Lorg/lwjgl/vulkan/VkDevice;"))
-	private void caustica$addDeviceExtensions(Args args) {
+			method = "createDevice(Ljava/lang/String;ILcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
+			at = @At(value = "INVOKE",
+					target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanBackend;createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;"))
+	private void caustica$augmentDeviceFeatures(Args args) {
+		FeatureSet base = args.get(0);
 		VulkanPhysicalDevice physicalDevice = args.get(1);
+		Set<String> extensions = new HashSet<>(base.extensions());
+		Set<VulkanFeature> features = new HashSet<>(base.features());
 
-		Collection<String> requested = args.get(0);
-		var augmented = new ArrayList<>(requested);
 		for (String extension : CAUSTICA_WANTED_EXTENSIONS) {
-			if (augmented.contains(extension)) {
+			if (extensions.contains(extension)) {
 				continue;
 			}
 			if (physicalDevice.hasDeviceExtension(extension)) {
-				augmented.add(extension);
+				extensions.add(extension);
 				CausticaMod.LOGGER.info("Enabling device extension {} for the Caustica runtime", extension);
 			} else {
 				CausticaMod.LOGGER.warn("Device extension {} not supported by {} — upscaling will be unavailable",
 						extension, physicalDevice.deviceName());
 			}
 		}
-		VulkanDiagnostics.addDeviceFaultExtension(augmented, physicalDevice);
-		RtHdr.addDeviceExtension(augmented, physicalDevice);
-		RtDeviceBringup.addExtensions(augmented, physicalDevice);
-		args.set(0, augmented);
+		VulkanDiagnostics.addDeviceFaultExtension(extensions, physicalDevice);
+		RtHdr.addDeviceExtension(extensions, physicalDevice);
+		RtDeviceBringup.addExtensions(extensions, physicalDevice);
 
-		caustica$addCoreDeviceFeatures(args, physicalDevice);
-		VulkanDiagnostics.addDeviceFaultFeature(args);
-		RtDeviceBringup.addFeatures(args, physicalDevice);
-		VulkanDiagnostics.logEnabledExtensions(augmented);
-	}
-
-	@SuppressWarnings("unchecked")
-	private void caustica$addCoreDeviceFeatures(Args args, VulkanPhysicalDevice physicalDevice) {
-		Set<VulkanFeature> features = new HashSet<>((Set<VulkanFeature>) args.get(2));
-		boolean changed = false;
+		if (extensions.contains("VK_KHR_dynamic_rendering")) {
+			if (caustica$supportsFeature(physicalDevice, DYNAMIC_RENDERING_FEATURE)) {
+				features.add(DYNAMIC_RENDERING_FEATURE);
+			} else {
+				CausticaMod.LOGGER.warn("Device [{}] lacks dynamicRendering; the raster world overlay is unavailable",
+						physicalDevice.deviceName());
+			}
+		}
 		for (VulkanFeature feature : SDK_SHADER_FEATURES) {
-			if (!caustica$supportsFeature(physicalDevice, feature)) {
-				if (loggedMissingSdkFeatures.add(feature.name())) {
-					CausticaMod.LOGGER.warn("Device [{}] lacks {}; FSR/DLSS SDK shaders may fail validation",
-							physicalDevice.deviceName(), feature.name());
+			if (caustica$supportsFeature(physicalDevice, feature)) {
+				if (features.add(feature)) {
+					CausticaMod.LOGGER.info("Enabling Vulkan feature {} for FSR/DLSS SDK shaders", feature.name());
 				}
-				continue;
+			} else if (loggedMissingSdkFeatures.add(feature.name())) {
+				CausticaMod.LOGGER.warn("Device [{}] lacks {}; FSR/DLSS SDK shaders may fail validation",
+						physicalDevice.deviceName(), feature.name());
 			}
+		}
 
-			if (features.add(feature)) {
-				changed = true;
-				CausticaMod.LOGGER.info("Enabling Vulkan feature {} for FSR/DLSS SDK shaders", feature.name());
-			}
-		}
-		if (changed) {
-			args.set(2, features);
-		}
+		VulkanDiagnostics.addDeviceFaultFeature(features);
+		RtDeviceBringup.addFeatures(features, physicalDevice);
+		VulkanDiagnostics.logEnabledExtensions(extensions);
+		args.set(0, new FeatureSet(base.name() + " + Caustica", extensions, features));
 	}
 
 	private static boolean caustica$supportsFeature(VulkanPhysicalDevice physicalDevice, VulkanFeature feature) {
@@ -146,24 +128,24 @@ public abstract class VulkanBackendMixin {
 	}
 
 	/**
-	 * Once the RT-augmented device is created, confirm the RT entry
-	 * points loaded and log the RT/AS limits. {@code device} is the local assigned just
-	 * before {@code createVma} runs.
+	 * Once the RT-augmented device is created, confirm the RT entry points loaded and log the RT/AS limits.
+	 * {@code device} is the local assigned just before {@code createVma} runs.
 	 */
 	@Inject(
-			method = "createDevice(JLcom/mojang/blaze3d/shaders/ShaderSource;Lcom/mojang/blaze3d/shaders/GpuDebugOptions;Ljava/lang/Runnable;)Lcom/mojang/blaze3d/systems/GpuDevice;",
-			at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanBackend;createVma(Lorg/lwjgl/vulkan/VkDevice;)J"))
-	private void caustica$probeRayTracing(long window, ShaderSource defaultShaderSource, GpuDebugOptions debugOptions,
-			Runnable criticalShaderLoader, CallbackInfoReturnable<GpuDevice> cir, @Local VkDevice device) {
+			method = "createDevice(Ljava/lang/String;ILcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
+			at = @At(value = "INVOKE",
+					target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanBackend;createVma(Lorg/lwjgl/vulkan/VkDevice;)J"))
+	private void caustica$probeRayTracing(String applicationName, int applicationVersion, GpuDebugOptions debugOptions,
+			CallbackInfoReturnable<GpuDevice> cir, @Local VkDevice device) {
 		VulkanDiagnostics.probe(device);
 		RtDeviceBringup.probe(device);
 	}
 
 	@Inject(
-			method = "createDevice(Ljava/util/Collection;Lcom/mojang/blaze3d/vulkan/VulkanPhysicalDevice;Ljava/util/Set;)Lorg/lwjgl/vulkan/VkDevice;",
-			at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VK12;vkCreateDevice(Lorg/lwjgl/vulkan/VkPhysicalDevice;Lorg/lwjgl/vulkan/VkDeviceCreateInfo;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Lorg/lwjgl/PointerBuffer;)I"))
-	private static void caustica$augmentDeviceCreateInfo(Collection<String> extensions,
-			VulkanPhysicalDevice physicalDevice, Set<VulkanFeature> features,
+			method = "createDevice(Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;Lcom/mojang/renderpearl/backend/vulkan/VulkanPhysicalDevice;)Lorg/lwjgl/vulkan/VkDevice;",
+			at = @At(value = "INVOKE",
+					target = "Lorg/lwjgl/vulkan/VK12;vkCreateDevice(Lorg/lwjgl/vulkan/VkPhysicalDevice;Lorg/lwjgl/vulkan/VkDeviceCreateInfo;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Lorg/lwjgl/PointerBuffer;)I"))
+	private static void caustica$augmentDeviceCreateInfo(FeatureSet featureSet, VulkanPhysicalDevice physicalDevice,
 			CallbackInfoReturnable<VkDevice> cir, @Local VkDeviceCreateInfo deviceCreateInfo) {
 		RtDeviceBringup.reserveComputeQueue(deviceCreateInfo, physicalDevice, MemoryStack.stackGet());
 		VulkanDiagnostics.attachNvDiagnosticsConfig(deviceCreateInfo, MemoryStack.stackGet());

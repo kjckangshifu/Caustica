@@ -2,8 +2,10 @@ package dev.comfyfluffy.caustica.rt.material;
 
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.sounds.BlockSoundSets;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.block.sounds.BlockSoundSet;
 
 import java.util.Set;
 
@@ -68,9 +70,9 @@ public final class RtMaterials {
     /** Stable, finite heuristic profile used as part of a compiled material key. */
     public static Profile profile(BlockState state) {
         if (state == null) return Profile.DEFAULT;
-        SoundType sound = state.getSoundType();
+        ResourceKey<BlockSoundSet> sound = state.getSounds().orElse(null);
         if (isMetal(sound)) return Profile.METAL;
-        if (sound == SoundType.GLASS) return Profile.GLASS;
+        if (BlockSoundSets.GLASS.equals(sound)) return Profile.GLASS;
         if (SMOOTH.contains(state.getBlock())) return Profile.SMOOTH;
         return Profile.DEFAULT;
     }
@@ -80,9 +82,9 @@ public final class RtMaterials {
         return profile(state).metalness();
     }
 
-    private static boolean isMetal(SoundType sound) {
-        return sound == SoundType.METAL || sound == SoundType.COPPER
-                || sound == SoundType.NETHERITE_BLOCK || sound == SoundType.ANVIL
-                || sound == SoundType.CHAIN;
+    private static boolean isMetal(ResourceKey<BlockSoundSet> sound) {
+        return BlockSoundSets.METAL.equals(sound) || BlockSoundSets.COPPER.equals(sound)
+                || BlockSoundSets.NETHERITE_BLOCK.equals(sound) || BlockSoundSets.ANVIL.equals(sound)
+                || BlockSoundSets.CHAIN.equals(sound);
     }
 }

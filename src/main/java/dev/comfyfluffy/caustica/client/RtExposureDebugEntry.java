@@ -2,10 +2,14 @@ package dev.comfyfluffy.caustica.client;
 
 import dev.comfyfluffy.caustica.rt.RtComposite;
 import dev.comfyfluffy.caustica.rt.pipeline.RtExposure;
+import net.minecraft.client.core.registries.BuiltInClientRegistries;
+import net.minecraft.client.core.registries.ClientRegistries;
+import net.minecraft.client.gui.components.debug.DebugGroups;
 import net.minecraft.client.gui.components.debug.DebugScreenDisplayer;
-import net.minecraft.client.gui.components.debug.DebugScreenEntries;
 import net.minecraft.client.gui.components.debug.DebugScreenEntry;
+import net.minecraft.core.Registry;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.jspecify.annotations.Nullable;
@@ -18,8 +22,13 @@ import org.jspecify.annotations.Nullable;
  * <p>{@code RtExposure.debugSummaryLine()} owns the displayed controller values.
  */
 public final class RtExposureDebugEntry implements DebugScreenEntry {
-    public static final Identifier ID = DebugScreenEntries.register(
-            Identifier.fromNamespaceAndPath("caustica", "rt_exposure"), new RtExposureDebugEntry());
+    public static final Identifier ID = Identifier.fromNamespaceAndPath("caustica", "rt_exposure");
+    public static final ResourceKey<DebugScreenEntry> KEY =
+            ResourceKey.create(ClientRegistries.DEBUG_SCREEN_ENTRY, ID);
+
+    public static void register() {
+        Registry.register(BuiltInClientRegistries.DEBUG_SCREEN_ENTRY, KEY, new RtExposureDebugEntry());
+    }
 
     @Override
     public void display(DebugScreenDisplayer displayer, @Nullable Level serverOrClientLevel,
@@ -34,7 +43,7 @@ public final class RtExposureDebugEntry implements DebugScreenEntry {
         }
         String line = exposure.debugSummaryLine();
         if (line != null) {
-            displayer.addLine(line);
+            displayer.addToGroup(DebugGroups.MISC, line);
         }
     }
 

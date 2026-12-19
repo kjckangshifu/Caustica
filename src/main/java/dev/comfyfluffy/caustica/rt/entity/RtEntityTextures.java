@@ -1,7 +1,7 @@
 package dev.comfyfluffy.caustica.rt.entity;
 
-import com.mojang.blaze3d.textures.GpuTextureView;
-import com.mojang.blaze3d.vulkan.VulkanGpuTextureView;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
 import dev.comfyfluffy.caustica.mixin.RenderSetupAccessor;
@@ -12,8 +12,9 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderType;
-import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.renderer.texture.ExternalTextureProvider;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.TextureResources;
 import net.minecraft.resources.Identifier;
 
 import java.lang.reflect.Method;
@@ -120,7 +121,7 @@ public final class RtEntityTextures {
         }
         long view = 0L;
         try {
-            GpuTextureView v = Minecraft.getInstance().getTextureManager().getTexture(atlasLocation).getTextureView();
+            GpuTextureView v = Minecraft.getInstance().getTextureManager().getTexture(atlasLocation).textureView();
             view = vkImageView(v);
         } catch (Throwable t) {
             if (!loggedFailure) {
@@ -146,8 +147,10 @@ public final class RtEntityTextures {
             whiteRegistered = true; // one attempt; on failure slotForAtlas caches the slot-0 fallback
             NativeImage image = new NativeImage(1, 1, false);
             image.setPixel(0, 0, 0xFFFFFFFF);
+            TextureResources resources = TextureResources.from2dImage(() -> "caustica RT white", image);
+            image.close();
             Minecraft.getInstance().getTextureManager()
-                    .register(WHITE_LOCATION, new DynamicTexture(() -> "caustica RT white", image));
+                    .registerProvider(WHITE_LOCATION, new ExternalTextureProvider(resources));
         }
         return slotForAtlas(WHITE_LOCATION);
     }

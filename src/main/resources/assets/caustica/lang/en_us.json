@@ -47,6 +47,30 @@
 	"caustica.options.rt.dlssQuality.2": "Quality",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
 
+	"caustica.options.rt.dlssPreset": "DLSS-RR Preset",
+	"caustica.options.rt.dlssPreset.tooltip": "Ray Reconstruction model/preset hint. Default follows the driver; D, E and F select the transformer presets documented by the SDK.",
+	"caustica.options.rt.dlssPreset.0": "Default",
+	"caustica.options.rt.dlssPreset.4": "Preset D",
+	"caustica.options.rt.dlssPreset.5": "Preset E",
+	"caustica.options.rt.dlssPreset.6": "Preset F",
+
+	"caustica.options.rt.frameGeneration": "DLSS Frame Generation",
+	"caustica.options.rt.frameGeneration.tooltip": "Generate interpolated frames to raise the displayed frame rate. Requires supported hardware and driver support.",
+
+	"caustica.options.rt.frameGenerationMulti": "Frame Generation Multiplier",
+	"caustica.options.rt.frameGenerationMulti.dynamic": "Dynamic MFG",
+	"caustica.options.rt.frameGenerationMulti.tooltip": "Dynamic MFG targets the display refresh rate automatically. Fixed values show displayed frames per rendered frame. Your GPU supports up to %s extra generated frame(s) per rendered frame.",
+
+	"caustica.options.rt.reflex": "NVIDIA Reflex",
+	"caustica.options.rt.reflex.tooltip": "Pace rendering and reduce input-to-display latency. Requires supported NVIDIA hardware.",
+
+	"caustica.options.rt.reflexBoost": "Reflex Low Latency Boost",
+	"caustica.options.rt.reflexBoost.tooltip": "Reduce GPU clock speed while Reflex is enabled to further lower latency.",
+
+	"caustica.options.rt.reflexFrameLimit": "Reflex Frame Limit",
+	"caustica.options.rt.reflexFrameLimit.tooltip": "Frame-pacing interval used by Reflex. Off disables the limit; higher values cap the frame rate.",
+	"caustica.options.rt.reflexFrameLimit.off": "Off",
+
 	"caustica.options.rt.debugView": "Debug View",
 	"caustica.options.rt.debugView.tooltip": "Inspect ray-tracing buffers and exposure diagnostics after the normal frame has rendered.",
 	"caustica.options.rt.debugView.0": "Off",

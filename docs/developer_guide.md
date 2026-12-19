@@ -43,8 +43,12 @@ export DLSS_SDK=/path/to/dlss-sdk
 export VULKAN_SDK=/path/to/vulkan-sdk
 ```
 
-`DLSS_SDK` must contain the NGX headers and static library. `VULKAN_SDK` must
-contain Vulkan headers.
+`DLSS_SDK` must contain the NGX headers and static library, plus the DLSS runtime
+libraries for the target platform: `nvngx_dlss.dll`, `nvngx_dlssd.dll`, and
+`nvngx_dlssg.dll` on Windows, or the corresponding
+`libnvidia-ngx-dlss*.so*` files on Linux. Caustica bundles all three for Ray
+Reconstruction, DLSS Super Resolution fallback, and Frame Generation.
+`VULKAN_SDK` must contain Vulkan headers.
 
 Then configure and build the native shim:
 

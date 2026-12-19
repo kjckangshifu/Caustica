@@ -1,7 +1,7 @@
 package dev.comfyfluffy.caustica.rt;
 
 import java.nio.IntBuffer;
-import java.util.List;
+import java.util.Set;
 
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTHdrMetadata;
@@ -11,7 +11,7 @@ import org.lwjgl.vulkan.VkHdrMetadataEXT;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkSurfaceFormatKHR;
 
-import com.mojang.blaze3d.vulkan.VulkanPhysicalDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanPhysicalDevice;
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.CausticaMod;
 
@@ -54,7 +54,7 @@ public final class RtHdr {
      * there is no feature struct to chain into device creation. HDR presentation still works when it is
      * absent; only the mastering hints to the presentation engine are unavailable.
      */
-    public static void addDeviceExtension(List<String> augmentedExtensions, VulkanPhysicalDevice physicalDevice) {
+    public static void addDeviceExtension(Set<String> augmentedExtensions, VulkanPhysicalDevice physicalDevice) {
         hdrMetadataExtensionEnabled = false;
         String extension = EXTHdrMetadata.VK_EXT_HDR_METADATA_EXTENSION_NAME;
         if (!physicalDevice.hasDeviceExtension(extension)) {

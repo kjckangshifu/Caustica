@@ -31,7 +31,7 @@ loom {
 			ideConfigGenerated = true
 			runDir = "run"
 			// java.lang.foreign restricted methods (FFM bindings to amd_fidelityfx_vk.dll)
-			vmArg "--enable-native-access=ALL-UNNAMED"
+            vmArg "--enable-native-access=ALL-UNNAMED"
 
             // NVIDIA NGX (DLSS) allocates ~1MB on the stack during init, which overflows Java's default 1MB thread stack.
             // pass -Xss here directly so the main render thread is resized before the VM parses JAVA_TOOL_OPTIONS.
@@ -261,6 +261,7 @@ def ngxNativePlatforms = [
 		],
 		vendorRoot: { dlssSdkRoot, vendorConfig -> new File(dlssSdkRoot, "lib/Windows_x86_64/${vendorConfig}") },
 		vendorIncludes: [
+			"nvngx_dlss.dll",
 			"nvngx_dlssd.dll",
 			"nvngx_dlssg.dll"
 		]
@@ -272,6 +273,7 @@ def ngxNativePlatforms = [
 		],
 		vendorRoot: { dlssSdkRoot, vendorConfig -> new File(dlssSdkRoot, "lib/Linux_x86_64/${vendorConfig}") },
 		vendorIncludes: [
+			"libnvidia-ngx-dlss.so*",
 			"libnvidia-ngx-dlssd.so*",
 			"libnvidia-ngx-dlssg.so*"
 		]

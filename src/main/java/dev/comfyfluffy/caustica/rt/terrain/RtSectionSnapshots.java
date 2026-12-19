@@ -16,7 +16,6 @@ import net.minecraft.world.level.chunk.EmptyLevelChunk;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
-import net.minecraft.world.level.levelgen.DebugLevelSource;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.biome.Biome;
@@ -115,7 +114,6 @@ final class RtSectionSnapshots {
         private final Object[] sections; // PalettedContainer<BlockState> or AIR, x-then-y-then-z minor
         private final CardinalLighting cardinalLighting;
         private final LevelLightEngine lightEngine;
-        private final boolean debug;
 
         Region(ClientLevel level, int minSectionX, int minSectionY, int minSectionZ, Object[] sections) {
             this.level = level;
@@ -125,7 +123,6 @@ final class RtSectionSnapshots {
             this.sections = sections;
             this.cardinalLighting = level.cardinalLighting();
             this.lightEngine = level.getLightEngine();
-            this.debug = level.isDebug();
         }
 
         @Override
@@ -134,16 +131,6 @@ final class RtSectionSnapshots {
             int x = pos.getX();
             int y = pos.getY();
             int z = pos.getZ();
-            if (debug) {
-                BlockState state = null;
-                if (y == 60) {
-                    state = Blocks.BARRIER.defaultBlockState();
-                }
-                if (y == 70) {
-                    state = DebugLevelSource.getBlockStateFor(x, z);
-                }
-                return state == null ? Blocks.AIR.defaultBlockState() : state;
-            }
             int index = (SectionPos.blockToSectionCoord(x) - minSectionX)
                     + (SectionPos.blockToSectionCoord(y) - minSectionY) * 3
                     + (SectionPos.blockToSectionCoord(z) - minSectionZ) * 9;

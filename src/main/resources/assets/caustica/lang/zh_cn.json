@@ -44,6 +44,30 @@
 	"caustica.options.rt.dlssQuality.2": "质量",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
 
+	"caustica.options.rt.dlssPreset": "DLSS-RR 预设",
+	"caustica.options.rt.dlssPreset.tooltip": "光线重建模型/预设提示。默认跟随驱动程序；D、E、F 对应 SDK 文档中的变换器预设。",
+	"caustica.options.rt.dlssPreset.0": "默认",
+	"caustica.options.rt.dlssPreset.4": "预设 D",
+	"caustica.options.rt.dlssPreset.5": "预设 E",
+	"caustica.options.rt.dlssPreset.6": "预设 F",
+
+	"caustica.options.rt.frameGeneration": "DLSS 帧生成",
+	"caustica.options.rt.frameGeneration.tooltip": "生成插值帧以提高显示帧率。需要受支持的硬件和驱动程序支持。",
+
+	"caustica.options.rt.frameGenerationMulti": "帧生成倍率",
+	"caustica.options.rt.frameGenerationMulti.dynamic": "动态多帧生成",
+	"caustica.options.rt.frameGenerationMulti.tooltip": "动态多帧生成会自动以显示刷新率为目标调整生成帧数。固定值表示每个渲染帧显示的帧数。你的 GPU 最多支持每个渲染帧额外生成 %s 帧。",
+
+	"caustica.options.rt.reflex": "NVIDIA Reflex",
+	"caustica.options.rt.reflex.tooltip": "调节渲染节奏并降低输入到显示的延迟。需要受支持的 NVIDIA 硬件。",
+
+	"caustica.options.rt.reflexBoost": "Reflex 低延迟增强",
+	"caustica.options.rt.reflexBoost.tooltip": "在启用 Reflex 时降低 GPU 频率，以进一步降低延迟。",
+
+	"caustica.options.rt.reflexFrameLimit": "Reflex 帧率限制",
+	"caustica.options.rt.reflexFrameLimit.tooltip": "Reflex 使用的帧节奏间隔。关闭则禁用限制；数值越高，允许的帧率上限越低。",
+	"caustica.options.rt.reflexFrameLimit.off": "关闭",
+
 	"caustica.options.rt.debugView": "调试视图",
 	"caustica.options.rt.debugView.tooltip": "显示光线追踪的中间缓冲区，而不是最终图像。",
 	"caustica.options.rt.debugView.0": "关闭",
