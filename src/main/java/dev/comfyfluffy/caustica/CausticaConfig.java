@@ -57,9 +57,12 @@ public final class CausticaConfig {
         @SuppressWarnings("unused")
         Object[] touch = {
             Rt.ENABLED, Rt.Composite.SPP, Rt.Composite.MAX_BOUNCES, Rt.Terrain.ASYNC_DISPATCH_PER_PASS, Rt.Omm.ENABLED,
-            Rt.Entities.ENABLED, Rt.Entities.GLOW_ENABLED, Rt.EntityTextures.MAX_TEXTURES, Rt.DlssRr.ENABLED, Rt.Fg.ENABLED,
+            Rt.Entities.ENABLED, Rt.Entities.GLOW_ENABLED, Rt.EntityTextures.MAX_TEXTURES, Rt.Denoiser.MODE,
+            Rt.Nrd.DIFFUSE_PREPASS_BLUR_RADIUS, Rt.Nrd.SPECULAR_PREPASS_BLUR_RADIUS, Rt.Nrd.MAX_BLUR_RADIUS,
+            Rt.Nrd.MAX_ACCUMULATED_FRAMES, Rt.Fg.ENABLED,
             Rt.Reflex.ENABLED, Rt.Exposure.MODE, Rt.Tonemap.GAMMA, Rt.FrameStats.ENABLED,
             Rt.Screenshots.EXR_ENABLED, Rt.Hdr.ENABLED, Ngx.PATH,
+            Rt.Diagnostics.GPU_CRASH_DUMPS, Rt.Diagnostics.HEAVY_CRASH_DIAGNOSTICS, Rt.Diagnostics.TEST_GPU_CRASH,
         };
     }
 
@@ -88,15 +91,35 @@ public final class CausticaConfig {
                 " Controls terrain loading. Higher limits can load terrain faster but use more CPU and GPU time.");
         FILE.setComment("frame-generation",
                 " DLSS Frame Generation. Requires supported NVIDIA hardware and drivers.\n"
-                        + " multi-frame-count sets generated frames per rendered frame (1 = 2x, 2 = 3x, ...).");
+                        + " multi-frame-count sets generated frames per rendered frame (1 = 2x, 2 = 3x, ...).\n"
+                        + " 0 selects dynamic MFG, which reserves the maximum multiplier up front and only\n"
+                        + " adjusts the generated frame count per frame afterwards. dynamic-target-fps sets\n"
+                        + " the dynamic target (0 = display refresh rate; ignored while V-Sync is on).");
         FILE.setComment("reflex",
                 " NVIDIA Reflex. Requires supported NVIDIA hardware and drivers.\n"
                         + " minimum-interval-us controls frame limiting; 0 disables the limit.");
+        FILE.setComment("denoiser",
+                " Denoiser for the ray-traced scene (mode):\n"
+                        + " 0 = DLSS Ray Reconstruction (denoise + upscale in one pass)\n"
+                        + " 1 = NVIDIA NRD (REBLUR diffuse + specular, SIGMA shadows) on the DLSS Super Resolution path\n"
+                        + " 2 = off (DLSS Super Resolution upscales the raw trace)");
+        FILE.setComment("nrd",
+                " REBLUR tuning used when denoiser.mode = 1. Prepass blur radii (pixels) rebuild skipped\n"
+                        + " diffuse/specular lobes spatially; max-blur-radius is the base spatial radius before\n"
+                        + " history converges; max-accumulated-frames caps temporal accumulation. Lower values\n"
+                        + " keep block edges sharper, higher values suppress more noise.");
         FILE.setComment("lights",
                 " Controls direct lighting from glowing blocks such as torches, glowstone, and lava.\n"
                         + " Set ris-candidates to 0 to disable it. stats, dump, and dump-radius are debugging options.");
         FILE.setComment("tonemap",
                 " Controls the final image. gamma: 1 is neutral; lower values brighten midtones.");
+        FILE.setComment("diagnostics",
+                " Crash diagnostics. gpu-crash-dumps writes Nsight Aftermath .nv-gpudmp and .json files to the\n"
+                        + " game directory on device loss (open the .nv-gpudmp in Nsight Graphics).\n"
+                        + " heavy-crash-diagnostics adds driver resource tracking, automatic checkpoints, shader\n"
+                        + " debug info and shader error reporting: much slower, only for chasing a live crash.\n"
+                        + " test-gpu-crash deliberately hangs the GPU once to verify the crash dump pipeline\n"
+                        + " (device lost; enable only for testing, then turn it back off).");
         FILE.setComment("exposure",
                 " Controls automatic exposure. manual-ev sets exposure in manual mode and adjusts it in auto mode.\n"
                         + " adapt-darken and adapt-brighten control adjustment speed in seconds.\n"
@@ -652,10 +675,54 @@ public final class CausticaConfig {
             }
         }
 
+        /**
+         * Scene denoiser selection. {@link #MODE_RR} uses DLSS Ray Reconstruction (denoise + upscale in one
+         * NGX pass); {@link #MODE_NRD} disables Ray Reconstruction and runs NVIDIA Real-Time Denoisers
+         * (REBLUR diffuse + specular, plus SIGMA for primary celestial shadows) on the DLSS Super
+         * Resolution fallback path before the SR upscale;
+         * {@link #MODE_OFF} skips denoising and lets DLSS Super Resolution upscale the raw trace.
+         */
+        public static final class Denoiser {
+            public static final int MODE_RR = 0;
+            public static final int MODE_NRD = 1;
+            public static final int MODE_OFF = 2;
+            public static final List<Integer> MODE_STEPS = List.of(MODE_RR, MODE_NRD, MODE_OFF);
+            public static final IntSetting MODE =
+                    intChoice("caustica.rt.denoiser", "denoiser.mode", MODE_RR, MODE_STEPS);
+
+            private Denoiser() {
+            }
+        }
+
+        /**
+         * REBLUR tuning used when {@link Denoiser#MODE} selects {@link Denoiser#MODE_NRD}. The defaults are
+         * tighter than NRD's generic 1-spp path-tracing preset: Caustica's primary direct lighting is
+         * deterministic, so the wide spatial kernels only blur edges. Manual edits require a restart (the
+         * settings are copied into the denoiser when the NRD instance is created).
+         */
+        public static final class Nrd {
+            /** Pre-accumulation spatial reuse radius in pixels for skipped diffuse lobes (NRD default 30). */
+            public static final FloatSetting DIFFUSE_PREPASS_BLUR_RADIUS =
+                    clampedFloat("caustica.rt.nrd.diffusePrepassBlurRadius", "nrd.diffuse-prepass-blur-radius", 8.0f, 0f, 64f);
+            /** Pre-accumulation spatial reuse radius in pixels for skipped specular lobes (NRD default 50). */
+            public static final FloatSetting SPECULAR_PREPASS_BLUR_RADIUS =
+                    clampedFloat("caustica.rt.nrd.specularPrepassBlurRadius", "nrd.specular-prepass-blur-radius", 16.0f, 0f, 64f);
+            /** Base (max) spatial denoising radius in pixels before history convergence shrinks it (NRD default 30). */
+            public static final FloatSetting MAX_BLUR_RADIUS =
+                    clampedFloat("caustica.rt.nrd.maxBlurRadius", "nrd.max-blur-radius", 12.0f, 1f, 64f);
+            /** Maximum linearly accumulated frames (NRD default 30). */
+            public static final IntSetting MAX_ACCUMULATED_FRAMES =
+                    clampedInt("caustica.rt.nrd.maxAccumulatedFrames", "nrd.max-accumulated-frames", 20, 1, 63);
+
+            private Nrd() {
+            }
+        }
+
         public static final class DlssRr {
-            public static final BooleanSetting ENABLED = bool("caustica.rt.dlssRr", "dlss-rr.enabled", true);
-            // NVSDK_NGX_RayReconstruction_Hint_Render_Preset: Default, D, E and F are the usable presets
-            // in DLSS SDK 310.x; the SDK documents the remaining values as removed or reverting to default.
+            // NVSDK_NGX_RayReconstruction_Hint_Render_Preset: only Default, D, E and F are usable in DLSS
+            // SDK 310.x; the SDK documents the remaining values as removed or reverting to default. E is the
+            // latest transformer model (required when a depth-of-field guide is supplied); F is the default
+            // RR2 model.
             public static final List<Integer> PRESET_STEPS = List.of(0, 4, 5, 6);
             public static final IntSetting PRESET =
                     intChoice("caustica.rt.dlssRr.preset", "dlss-rr.preset", 0, PRESET_STEPS);
@@ -672,13 +739,36 @@ public final class CausticaConfig {
             }
         }
 
+        /**
+         * DLSS Super Resolution, used when the denoiser is not DLSS Ray Reconstruction (or RR is
+         * unavailable). Quality is shared with {@link DlssRr#QUALITY}; only the render preset is separate.
+         */
+        public static final class DlssSr {
+            // NVSDK_NGX_DLSS_Hint_Render_Preset values valid in DLSS SDK 310.x: Default(0) lets the SR feature
+            // choose its per-mode default, J(10), K(11), L(12) and M(13) are the transformer presets. Older
+            // lettered values are removed or deprecated, and later ones revert to the DLL default.
+            public static final List<Integer> PRESET_STEPS = List.of(0, 10, 11, 12, 13);
+            public static final IntSetting PRESET =
+                    intChoice("caustica.rt.dlssSr.preset", "dlss-sr.preset", 0, PRESET_STEPS);
+
+            private DlssSr() {
+            }
+        }
+
         /** DLSS Frame Generation. Default off; gated additionally by hardware/driver availability. */
         public static final class Fg {
             public static final BooleanSetting ENABLED = bool("caustica.rt.fg", "frame-generation.enabled", false);
             // 0 selects dynamic generation (target the display refresh rate); positive values are the
-            // number of additional generated frames per rendered frame.
+            // number of additional generated frames per rendered frame. Dynamic mode keeps the swapchain
+            // and the interpolated-frame pool reserved at the maximum multiplier by design, so runtime
+            // multiplier changes only alter the generated frame count/index per rendered frame and never
+            // rebuild the swapchain or the DLSSG feature.
             public static final IntSetting MULTI_FRAME_COUNT =
                     intAtLeast("caustica.rt.fg.multiFrameCount", "frame-generation.multi-frame-count", 1, 0);
+            // Dynamic MFG target in FPS; 0 follows the display refresh rate. Mirrors Streamline's
+            // dynamicTargetFrameRate: while V-Sync is on the target always follows the refresh rate.
+            public static final IntSetting DYNAMIC_TARGET_FPS =
+                    clampedInt("caustica.rt.fg.dynamicTargetFps", "frame-generation.dynamic-target-fps", 0, 0, 500);
             /** Create-time DLSS-G Lite Candidate Blending switch; trades some generated-frame quality for cost. */
             public static final BooleanSetting LITE_CANDIDATE_BLENDING =
                     bool("caustica.rt.fg.liteCandidateBlending", "frame-generation.lite-candidate-blending", false);
@@ -854,6 +944,21 @@ public final class CausticaConfig {
              * while chasing a live device-loss crash. */
             public static final BooleanSetting HEAVY_CRASH_DIAGNOSTICS =
                     bool("caustica.rt.heavyCrashDiagnostics", "diagnostics.heavy-crash-diagnostics", false);
+            /**
+             * Nsight Aftermath GPU crash dumps on device loss: writes {@code caustica-*.nv-gpudmp}
+             * (openable in Nsight Graphics) and a decoded {@code .json} summary into the game directory.
+             * Enabled by default; base collection is lightweight. Heavy details (resource tracking,
+             * automatic checkpoints, shader debug info) still require {@link #HEAVY_CRASH_DIAGNOSTICS}.
+             */
+            public static final BooleanSetting GPU_CRASH_DUMPS =
+                    bool("caustica.rt.gpuCrashDumps", "diagnostics.gpu-crash-dumps", true);
+            /**
+             * Self-test for the crash dump pipeline: deliberately hangs the GPU once (device lost) shortly
+             * after the first world frames. Only honoured when {@link #GPU_CRASH_DUMPS} is enabled. Off by
+             * default; takes effect on the next world join and crashes the GPU session.
+             */
+            public static final BooleanSetting TEST_GPU_CRASH =
+                    bool("caustica.rt.testGpuCrash", "diagnostics.test-gpu-crash", false);
 
             private Diagnostics() {
             }

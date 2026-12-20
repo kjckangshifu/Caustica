@@ -383,7 +383,7 @@ public final class RtExposure {
                 + ", curve=" + CausticaConfig.Rt.Exposure.curve() + ")"
                 : Float.toString(manualExposureScale());
         CausticaMod.LOGGER.info("RT display exposure: mode={}, exposure={}, "
-                        + "tonemap=aces2.0(lookPackage={},gamma={}), DLSS-RR exposure=NGX auto",
+                        + "tonemap=aces2.0(lookPackage={},gamma={}); DLSS-RR ignores exposure hints",
                 mode.configName, exposureText, RtLookPackage.current().id(),
                 CausticaConfig.Rt.Tonemap.GAMMA.value());
     }

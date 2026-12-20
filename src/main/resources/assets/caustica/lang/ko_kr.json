@@ -1,49 +1,57 @@
 {
 	"caustica.options.rt.header": "레이 트레이싱",
-
 	"caustica.options.rt.exposureMode": "노출",
 	"caustica.options.rt.exposureMode.tooltip": "레이 트레이싱 이미지가 디스플레이 밝기에 매핑되는 방식을 정합니다. 자동은 장면 휘도에 맞춰 조정하고, 수동은 노출 값을 그대로 사용합니다.",
 	"caustica.options.rt.exposureMode.auto": "자동",
 	"caustica.options.rt.exposureMode.manual": "수동",
-
 	"caustica.options.rt.manualEv": "노출 EV",
 	"caustica.options.rt.manualEv.tooltip": "스톱 단위의 노출 보정입니다. 수동에서는 고정 노출로 사용되며, 자동에서는 자동 노출을 더 밝거나 어둡게 보정합니다.",
-
 	"caustica.options.rt.spp": "픽셀당 샘플 수",
 	"caustica.options.rt.spp.tooltip": "각 프레임에서 픽셀마다 사용하는 패스 트레이싱 샘플 수입니다. 높을수록 깨끗하지만 더 많은 성능이 필요합니다.",
-
 	"caustica.options.rt.maxBounces": "경로 바운스",
 	"caustica.options.rt.maxBounces.tooltip": "첫 번째 충돌 이후의 보조 패스 트레이싱 바운스 최대 수입니다. 높을수록 더 많은 간접광을 포착하지만 비용이 증가합니다.",
-
 	"caustica.options.rt.entities": "레이 트레이싱 엔티티",
 	"caustica.options.rt.entities.tooltip": "레이 트레이싱 장면에 엔티티와 블록 엔티티를 포함합니다.",
-
 	"caustica.options.rt.particles": "레이 트레이싱 파티클",
 	"caustica.options.rt.particles.tooltip": "트레이싱된 장면 안에서 파티클을 카메라 광선 빌보드로 그립니다.",
-
 	"caustica.options.rt.glow": "엔티티 발광 윤곽선",
 	"caustica.options.rt.glow.tooltip": "발광 중인 엔티티 주위에 바닐라 발광 효과 윤곽선(벽 너머 표시)을 그립니다.",
-
 	"caustica.options.rt.waterWaves": "애니메이션 물",
 	"caustica.options.rt.waterWaves.tooltip": "움직이는 물결 하이라이트를 위해 물 표면 노멀을 애니메이션합니다.",
-
 	"caustica.options.rt.hdr": "HDR 출력",
 	"caustica.options.rt.hdr.tooltip": "디스플레이가 지원하는 경우 SDR 대신 HDR(ST.2084/PQ)로 표시합니다. 게임을 다시 시작한 뒤 적용됩니다.",
-
 	"caustica.options.rt.hdrPaperWhite": "HDR 페이퍼 화이트",
 	"caustica.options.rt.hdrPaperWhite.tooltip": "SDR 상당 장면 밝기를 HDR 디스플레이에서 매핑할 절대 밝기(nits)입니다.",
-
 	"caustica.options.rt.hdrPeak": "HDR 최대 밝기",
 	"caustica.options.rt.hdrPeak.tooltip": "하이라이트가 롤오프되는 대상 절대 밝기(nits)입니다. 디스플레이의 최대 HDR 밝기에 맞추세요.",
-
 	"caustica.options.rt.dlssQuality": "DLSS 품질",
-	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction 품질 모드입니다. 낮은 품질 모드는 더 적은 픽셀을 렌더링하고 더 강하게 업스케일하여 프레임레이트를 높입니다. 높은 품질 모드는 더 많은 픽셀을 렌더링하여 더 선명한 이미지를 만듭니다. DLSS Ray Reconstruction이 활성화된 경우에만 이미지에 영향을 줍니다.",
+	"caustica.options.rt.dlssQuality.tooltip": "Ray Reconstruction과 Super Resolution 폴백이 공유하는 DLSS 품질 모드입니다. 낮은 품질 모드는 더 적은 픽셀을 렌더링하고 더 강하게 업스케일하여 프레임레이트를 높입니다. 높은 품질 모드는 더 많은 픽셀을 렌더링하여 더 선명한 이미지를 만듭니다.",
 	"caustica.options.rt.dlssQuality.3": "울트라 성능",
 	"caustica.options.rt.dlssQuality.0": "성능",
 	"caustica.options.rt.dlssQuality.1": "균형",
 	"caustica.options.rt.dlssQuality.2": "품질",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
+	"caustica.options.rt.dlssPreset": "DLSS-RR 프리셋",
+	"caustica.options.rt.dlssPreset.tooltip": "Ray Reconstruction 모델 프리셋입니다. 기본값은 드라이버가 선택하게 합니다. D는 transformer 모델, E는 최신 transformer 모델(피사계 심도 가이드가 필요할 때 사용), F는 기본 RR2 모델을 선택합니다.",
+	"caustica.options.rt.dlssPreset.0": "기본값",
+	"caustica.options.rt.dlssPreset.4": "프리셋 D",
+	"caustica.options.rt.dlssPreset.5": "프리셋 E",
+	"caustica.options.rt.dlssPreset.6": "프리셋 F",
+	"caustica.options.rt.dlssSrPreset": "DLSS-SR 프리셋",
+	"caustica.options.rt.dlssSrPreset.tooltip": "Ray Reconstruction이 비활성화되었거나 사용할 수 없을 때 쓰는 폴백용 Super Resolution 프리셋입니다. 자동은 DLSS 런타임이 모드별 기본 프리셋을 선택하게 합니다(DLSS 310.x에서는 성능이 프리셋 M, 울트라 성능이 L, 그 외는 K). J, K, L, M은 선택한 프리셋을 모든 모드에 적용합니다. Ray Reconstruction이 활성화된 동안에는 효과가 없습니다.",
+	"caustica.options.rt.dlssSrPreset.0": "자동",
+	"caustica.options.rt.dlssSrPreset.10": "프리셋 J",
+	"caustica.options.rt.dlssSrPreset.11": "프리셋 K",
+	"caustica.options.rt.dlssSrPreset.12": "프리셋 L",
+	"caustica.options.rt.dlssSrPreset.13": "프리셋 M",
+	"caustica.options.rt.denoiser": "노이즈 제거",
+	"caustica.options.rt.denoiser.tooltip": "레이 트레이싱 이미지의 노이즈 제거 방식입니다. DLSS Ray Reconstruction은 노이즈 제거와 업스케일을 한 번에 처리합니다. NVIDIA NRD는 DLSS Super Resolution 경로(Ray Reconstruction 꺼짐)에서 REBLUR(확산 + 반사)와 SIGMA(태양/달 그림자)를 실행하며, 함께 번들된 NRD 런타임이 필요합니다. 끄기는 노이즈 제거 없이 원본 레이 트레이싱 결과를 업스케일합니다.",
+	"caustica.options.rt.denoiser.0": "DLSS Ray Reconstruction",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "끄기",
+	"caustica.options.rt.frameGenerationTarget": "동적 MFG 목표",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "동적 MFG가 목표로 하는 프레임레이트입니다. 자동은 디스플레이 주사율을 따릅니다. 사용자 지정 목표는 수직 동기화가 꺼져 있을 때만 적용되며, 수직 동기화가 켜져 있으면 항상 디스플레이 주사율을 목표로 합니다. 프레임 생성 배율이 '동적 MFG'일 때만 사용됩니다.",
+	"caustica.options.rt.frameGenerationTarget.auto": "자동(디스플레이 주사율)",
 	"caustica.options.rt.debugView": "디버그 보기",
 	"caustica.options.rt.debugView.tooltip": "최종 이미지 대신 중간 레이 트레이싱 버퍼를 시각화합니다.",
 	"caustica.options.rt.debugView.0": "꺼짐",

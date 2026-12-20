@@ -31,9 +31,19 @@ abstract class GenerateRtBindings extends DefaultTask {
                     TLAS: "topLevelAS", OUTPUT: "outImage", BLOCK_ALBEDO: "blockAlbedoAtlas",
                     G_NORMAL: "gNormal", G_ALBEDO: "gAlbedo", G_DEPTH: "gDepth", G_MOTION: "gMotion",
                     G_SPEC_ALBEDO: "gSpecAlbedo", G_SPEC_MOTION: "gSpecMotion",
+                    NRD_DIFF_SIGNAL: "nrdDiffSignal", NRD_SPEC_SIGNAL: "nrdSpecSignal", VIEWZ: "gViewZ",
+                    NRD_SHADOW_TERM: "nrdShadowTerm", NRD_PENUMBRA: "nrdPenumbra",
                     CELESTIALS: "celestialsAtlas", SKY_VIEW: "skyViewLut", TRANSMITTANCE: "transmittanceLut",
                     ENTITY_ALBEDO: "entityAlbedoTex", MATERIAL_SURFACE0: "materialSurface0Tex",
                     MATERIAL_NORMAL_AO: "materialNormalAoTex", MATERIAL_SURFACE1: "materialSurface1Tex"]],
+            [prefix: "NRD_PREPARE", source: "pipelines/nrd/prepare.comp.slang", resources: [
+                    DIFF_SIGNAL: "diffSignal", SPEC_SIGNAL: "specSignal", NORMAL: "gNormal",
+                    MOTION: "gMotion", VIEWZ: "gViewZ", MV: "nrdMv", NORMAL_ROUGH: "nrdNormalRough",
+                    ALBEDO: "gAlbedo"]],
+            [prefix: "NRD_COMPOSITE", source: "pipelines/nrd/composite.comp.slang", resources: [
+                    DENOISED_DIFF: "denoisedDiff", DENOISED_SPEC: "denoisedSpec",
+                    TRACE_COLOR: "traceColor", VIEWZ: "gViewZ", ALBEDO: "gAlbedo",
+                    SHADOW_TERM: "nrdShadowTerm", SHADOW: "nrdShadow"]],
             [prefix: "DISPLAY", source: "pipelines/display/main.comp.slang", resources: [
                     OUTPUT: "outputImage", RT_IMAGE: "rtImage", EXPOSURE: "exposureImage", HDR_OUTPUT: "hdrImage",
                     SDR_TONE_LUT: "toneLut", HDR_TONE_LUT: "hdrToneLut", LOOK_LUT: "lookLut", BLOOM: "bloomImage"]],
@@ -120,7 +130,10 @@ abstract class GenerateRtBindings extends DefaultTask {
                 constants.WORLD_SET = ordinary.values().first().set
                 ordinary.each { suffix, location -> constants["WORLD_${suffix}"] = location.index }
                 def guides = ordinary.findAll { suffix, ignored -> (suffix as String).startsWith("G_") }
-                def storageImages = guides + ordinary.findAll { suffix, ignored -> suffix == "OUTPUT" }
+                def nrdSignals = ordinary.findAll { suffix, ignored ->
+                    (suffix as String).startsWith("NRD_") || suffix == "VIEWZ"
+                }
+                def storageImages = guides + ordinary.findAll { suffix, ignored -> suffix == "OUTPUT" } + nrdSignals
                 def samplers = ordinary.findAll { suffix, ignored -> suffix != "TLAS" && !storageImages.containsKey(suffix) }
                 constants.WORLD_GUIDE_COUNT = guides.size()
                 constants.WORLD_SET_BINDING_COUNT = ordinary.values()*.index.max() + 1

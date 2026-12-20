@@ -13,6 +13,10 @@ public static WorldPush worldPush = {};
 // HitObject trace/invoke calls, mirroring the GLSL rayPayloadEXT global.
 public static Payload payload = {};
 
+// worldPush.flags bit: the primary celestial NEE is split out for SIGMA shadow denoising (index.rgen
+// writes unshadowed term + penumbra, the NRD composite multiplies the denoised shadow back in).
+public static const uint FLAG_NRD_SHADOW_SPLIT = 32u;
+
 public struct VisibilityResult {
     public float3 transmittance;
     public float waterHitT;

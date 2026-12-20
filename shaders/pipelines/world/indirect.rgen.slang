@@ -34,8 +34,57 @@ import bindings;
 
 // Atmospheric transmittance LUT (RtSkyLut), also bound to world.rmiss at the same binding: raygen reads it
 // to colour the NEE sun/moonlight, the miss shader reads it to tint the visible discs and stars.
-public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
+// Raw NRD signal carried out of the path loop. Only the raw radiance and the raw first-bounce hit
+// distance are produced here; RtNrd's prepare pass converts them into NRD's packed inputs (YCoCg
+// radiance + normalized hit distance, oct-packed normal/roughness, UV motion vectors).
+public struct NrdSignal {
+    public float3 diffRadiance;
+    public float3 specRadiance;
+    public float diffHitSum;
+    public float diffHitCount;
+    public float specHitSum;
+    public float specHitCount;
+    // SIGMA shadow split: primary celestial NEE without visibility (pre-exposure), and the penumbra
+    // radius in world units (0 = not extracted, NRD_HIT_MISS = lit / no occluder).
+    public float3 shadowTermSum;
+    public float penumbra;
+};
+
+// Missing continuation (escaped to sky) reported as NRD's FP16 "no occluder" distance.
+static const float NRD_HIT_MISS = 65504.0;
+
+// SIGMA shadow split applies only to a binary (fully visible or fully blocked) primary celestial shadow:
+// tinted transmittance (stained glass, translucent panes, water caustics) stays in the radiance path
+// because SIGMA_SHADOW carries a single-channel shadow.
+bool nrdShadowExtractable(float3 vis) {
+    float mx = max(vis.r, max(vis.g, vis.b));
+    float mn = min(vis.r, min(vis.g, vis.b));
+    return mx <= 1.0e-4 || mn >= 0.999;
+}
+
+// Penumbra radius for SIGMA: occluder distance * tan(light angular radius) / 2, or "lit" on a miss.
+float nrdPenumbraRadius(float occluderT, float lightHalfAngle) {
+    return occluderT < 0.0
+            ? NRD_HIT_MISS
+            : max(occluderT * tan(max(lightHalfAngle, 1.0e-5)) * 0.5, 1.0e-4);
+}
+
+public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sampleIndex, inout NrdSignal nrd) {
     float3 L = float3(0.0, 0.0, 0.0);
+    // NRD split: at the primary surface the path belongs to exactly one lobe (probabilistic selection).
+    // Direct lighting at the primary vertex is split analytically into its diffuse and specular halves,
+    // but only the selected lobe's half is emitted; the unseen lobe is reconstructed spatially by NRD.
+    float3 nrdDiffL = float3(0.0, 0.0, 0.0);
+    float3 nrdSpecL = float3(0.0, 0.0, 0.0);
+    float nrdDiffHit = 0.0;
+    float nrdSpecHit = 0.0;
+    // A leaf queued by pass A starts on a dielectric continuation: it is specular from the start.
+    int nrdRoute = seg.bounce > 0 ? 1 : 0;
+    bool nrdPrimaryPending = seg.bounce == 0;
+    bool nrdHitPending = seg.bounce > 0;
+    int nrdHitLobe = seg.bounce > 0 ? 1 : 0;
+    float3 nrdPrimaryDiffDirect = float3(0.0, 0.0, 0.0);
+    float3 nrdPrimarySpecDirect = float3(0.0, 0.0, 0.0);
     float3 ro = seg.ro;
     float3 rd = seg.rd;
     float3 throughput = seg.throughput;
@@ -89,6 +138,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
                       showCelestial, rayConeWidth, rayConeSpread);
 #endif
 
+        if (nrdHitPending) {
+            float firstHit = payload.hitT >= 0.0 ? payload.hitT : NRD_HIT_MISS;
+            if (nrdHitLobe == 0) {
+                nrdDiffHit = firstHit;
+            } else {
+                nrdSpecHit = firstHit;
+            }
+            nrdHitPending = false;
+        }
+
         if (payload.hitT < 0.0) {
             // A ray still in water should leave through a water interface. A miss instead means the
             // streamed/open volume has no known exit; do not reinterpret that unknown region as air
@@ -102,6 +161,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             // packed show-celestial flag decides whether this path segment may see the bright disc.
             float3 sky = payloadSky();
             L += throughput * sky; // escaped to sky
+            if (nrdPrimaryPending) {
+                // Primary ray never hit geometry: sky radiance is treated as an unoccluded diffuse lobe.
+                nrdDiffL += throughput * sky;
+                nrdDiffHit = NRD_HIT_MISS;
+                nrdPrimaryPending = false;
+            } else if (nrdRoute == 0) {
+                nrdDiffL += throughput * sky;
+            } else {
+                nrdSpecL += throughput * sky;
+            }
             break;
         }
 
@@ -133,7 +202,19 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             // A dielectric has no local shading term. At the path cap its continuation cannot be traced,
             // so avoid computing an unused Fresnel choice, medium update, and roulette step.
             if (bounce >= maxBounces) {
+                if (nrdPrimaryPending) {
+                    nrdDiffL += nrdPrimaryDiffDirect;
+                    nrdPrimaryPending = false;
+                }
                 break;
+            }
+            if (nrdPrimaryPending) {
+                // A dielectric primary surface is purely specular: reflection and refraction both live in
+                // the specular lobe, so the whole continuation (and its first hit distance) is specular.
+                nrdPrimaryPending = false;
+                nrdRoute = 1;
+                nrdHitPending = true;
+                nrdHitLobe = 1;
             }
             bool isWater = material == MATERIAL_WATER;
             bool entering = payloadDielectricEntering();
@@ -212,8 +293,25 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             if (ndl > 0.0) {
                 float3 shadowOrigin = hitPos + (signedNdl >= 0.0 ? n : -n) * SURF_BIAS;
                 float3 vis = visibility(shadowOrigin, lightDir, 10000.0).transmittance;
-                if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                    L += throughput * albedo * INV_PI * celestialLight.illuminance * ndl * vis;
+                float3 shadowFree = throughput * albedo * INV_PI * celestialLight.illuminance * ndl;
+                bool extractShadow = (worldPush.flags & FLAG_NRD_SHADOW_SPLIT) != 0u
+                        && !medium.current.water && nrdShadowExtractable(vis);
+                if (extractShadow) {
+                    nrd.shadowTermSum += shadowFree;
+                    if (sampleIndex == 0u) {
+                        nrd.penumbra = nrdPenumbraRadius(
+                                shadowHitDistance(shadowOrigin, lightDir, 10000.0), lightHalfAngle);
+                    }
+                } else if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                    float3 term = shadowFree * vis;
+                    L += term;
+                    if (nrdPrimaryPending) {
+                        nrdPrimaryDiffDirect += term;
+                    } else if (nrdRoute == 0) {
+                        nrdDiffL += term;
+                    } else {
+                        nrdSpecL += term;
+                    }
                 }
             }
 
@@ -224,12 +322,31 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
                 float3 v = -rd;
                 Reservoir r = risInitial(hitPos, n, v, rd, albedo, float3(0.0, 0.0, 0.0), 1.0,
                                          true, 0.0, seed, proposalSeed);
-                L += throughput * shadeReservoir(r, hitPos, n, v, rd, albedo, float3(0.0, 0.0, 0.0), 1.0,
+                float3 term = throughput * shadeReservoir(r, hitPos, n, v, rd, albedo, float3(0.0, 0.0, 0.0), 1.0,
                                                  true, 0.0);
+                L += term;
+                if (nrdPrimaryPending) {
+                    nrdPrimaryDiffDirect += term;
+                } else if (nrdRoute == 0) {
+                    nrdDiffL += term;
+                } else {
+                    nrdSpecL += term;
+                }
             }
 
             if (bounce >= maxBounces) {
+                if (nrdPrimaryPending) {
+                    nrdDiffL += nrdPrimaryDiffDirect;
+                    nrdPrimaryPending = false;
+                }
                 break;
+            }
+            if (nrdPrimaryPending) {
+                // Particle billboards are diffuse receivers.
+                nrdPrimaryPending = false;
+                nrdRoute = 0;
+                nrdHitPending = true;
+                nrdHitLobe = 0;
             }
             throughput *= albedo;
             ro = hitPos + n * SURF_BIAS;
@@ -271,7 +388,15 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
         // RIS is skipped must also gather emission directly or that light is lost outright.
         bool gateEmitter = risOn && payloadEmitterInList();
         if (emission > 0.0 && (!gateEmitter || showCelestial)) {
-            L += throughput * albedo * emission;
+            float3 term = throughput * albedo * emission;
+            L += term;
+            if (nrdPrimaryPending) {
+                nrdPrimaryDiffDirect += term;
+            } else if (nrdRoute == 0) {
+                nrdDiffL += term;
+            } else {
+                nrdSpecL += term;
+            }
         }
 
         // NEE: direct light from the dominant celestial body (sun by day, moon by night) — Lambert
@@ -294,17 +419,38 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             if (medium.current.water && waterWaves && shadow.waterHitT > 0.0) {
                 vis *= waterCaustic(p + lightDir * shadow.waterHitT, lightDir, shadow.waterHitT);
             }
-            if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                float3 brdf = diffAlb * INV_PI; // Lambertian diffuse (f = albedo/PI)
-                float3 h = normalize(lightDir + v);
-                float ndh = max(0.0, dot(n, h));
-                float ndv = max(1.0e-4, dot(n, v));
-                float vdh = max(0.0, dot(v, h));
-                float D = ggxD(ndh, rough);
-                float G = ggxG1(ndv, rough) * ggxG1(ndl, rough); // separable Smith masking
-                float3 F = fresnelSchlick(vdh, F0);
-                brdf += (D * G) * F / (4.0 * ndv * ndl); // Cook–Torrance specular
-                L += throughput * brdf * celestialLight.illuminance * ndl * vis;
+            float3 diffBrdf = diffAlb * INV_PI; // Lambertian diffuse (f = albedo/PI)
+            float3 h = normalize(lightDir + v);
+            float ndh = max(0.0, dot(n, h));
+            float ndv = max(1.0e-4, dot(n, v));
+            float vdh = max(0.0, dot(v, h));
+            float D = ggxD(ndh, rough);
+            float G = ggxG1(ndv, rough) * ggxG1(ndl, rough); // separable Smith masking
+            float3 F = fresnelSchlick(vdh, F0);
+            float3 specBrdf = (D * G) * F / (4.0 * ndv * ndl); // Cook–Torrance specular
+            float3 shadowFree = throughput * (diffBrdf + specBrdf) * celestialLight.illuminance * ndl;
+            // SIGMA shadow split (primary surface only, binary shadows only): the unshadowed term and a
+            // penumbra ray feed NRD SIGMA; the denoised shadow is multiplied back in the NRD composite.
+            bool extractShadow = bounce == 0 && (worldPush.flags & FLAG_NRD_SHADOW_SPLIT) != 0u
+                    && !medium.current.water && nrdShadowExtractable(vis);
+            if (extractShadow) {
+                nrd.shadowTermSum += shadowFree;
+                if (sampleIndex == 0u) {
+                    nrd.penumbra = nrdPenumbraRadius(
+                            shadowHitDistance(p, lightDir, 10000.0), lightHalfAngle);
+                }
+            } else if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
+                float3 diffTerm = throughput * diffBrdf * celestialLight.illuminance * ndl * vis;
+                float3 specTerm = throughput * specBrdf * celestialLight.illuminance * ndl * vis;
+                L += diffTerm + specTerm;
+                if (nrdPrimaryPending) {
+                    nrdPrimaryDiffDirect += diffTerm;
+                    nrdPrimarySpecDirect += specTerm;
+                } else if (nrdRoute == 0) {
+                    nrdDiffL += diffTerm + specTerm;
+                } else {
+                    nrdSpecL += diffTerm + specTerm;
+                }
             }
         }
 
@@ -317,8 +463,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             float activeSss = hitDepth <= MAX_SSS_INDIRECT_DEPTH ? sss : 0.0;
             Reservoir r = risInitial(hitPos, n, v, rd, diffAlb, F0, rough, false, activeSss,
                                      seed, proposalSeed);
-            L += throughput * shadeReservoir(r, hitPos, n, v, rd, diffAlb, F0, rough, false,
+            float3 term = throughput * shadeReservoir(r, hitPos, n, v, rd, diffAlb, F0, rough, false,
                                              activeSss);
+            L += term;
+            if (nrdPrimaryPending) {
+                nrdPrimaryDiffDirect += term;
+            } else if (nrdRoute == 0) {
+                nrdDiffL += term;
+            } else {
+                nrdSpecL += term;
+            }
         }
 
         // Thin-surface SSS transmission. Light entering from the back face scatters through toward the
@@ -339,7 +493,15 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
                 }
                 if (max(visB.r, max(visB.g, visB.b)) > 0.0) {
                     float cosT = dot(lightDir, rd);
-                    L += throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl * celestialLight.illuminance * visB;
+                    float3 term = throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl * celestialLight.illuminance * visB;
+                    L += term;
+                    if (nrdPrimaryPending) {
+                        nrdPrimaryDiffDirect += term;
+                    } else if (nrdRoute == 0) {
+                        nrdDiffL += term;
+                    } else {
+                        nrdSpecL += term;
+                    }
                 }
             }
         }
@@ -347,6 +509,10 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
         // Preserve all local lighting at the terminal hit, but do not sample a continuation that the
         // bounce loop cannot trace.
         if (bounce >= maxBounces) {
+            if (nrdPrimaryPending) {
+                nrdDiffL += nrdPrimaryDiffDirect;
+                nrdPrimaryPending = false;
+            }
             break;
         }
 
@@ -367,6 +533,10 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
                 l = reflect(rd, h); // rd = -v: reflect the incoming ray about the microfacet normal
                 float ndl2 = dot(n, l);
                 if (ndl2 <= 0.0) {
+                    if (nrdPrimaryPending) {
+                        nrdDiffL += nrdPrimaryDiffDirect;
+                        nrdPrimaryPending = false;
+                    }
                     break; // microfacet reflects below the surface: terminate this path
                 }
                 // VNDF + separable Smith ⇒ weight = F · G2/G1(v) = F · G1(l); divide by the lobe pdf ps.
@@ -377,12 +547,26 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             ro = p;
             rd = l;
             showCelestial = true; // specular lobe: this ray is a (glossy) mirror — show the disc
+            if (nrdPrimaryPending) {
+                nrdPrimaryPending = false;
+                nrdRoute = 1;
+                nrdSpecL += nrdPrimarySpecDirect;
+                nrdHitPending = true;
+                nrdHitLobe = 1;
+            }
         } else {
             throughput *= diffAlb / (1.0 - ps);
             ro = p;
             rd = cosineDir(n, seed);
             rayConeSpread = max(rayConeSpread, RAY_CONE_DIFFUSE_SPREAD);
             showCelestial = false; // diffuse lobe: disc covered by NEE, hide it (anti-firefly)
+            if (nrdPrimaryPending) {
+                nrdPrimaryPending = false;
+                nrdRoute = 0;
+                nrdDiffL += nrdPrimaryDiffDirect;
+                nrdHitPending = true;
+                nrdHitLobe = 0;
+            }
         }
 
         // Russian roulette on deeper bounces: survive with prob = max channel, rescale survivors.
@@ -393,6 +577,16 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint sampleIndex) {
             }
             throughput /= q;
         }
+    }
+    nrd.diffRadiance += nrdDiffL;
+    nrd.specRadiance += nrdSpecL;
+    if (nrdDiffHit > 0.0) {
+        nrd.diffHitSum += nrdDiffHit;
+        nrd.diffHitCount += 1.0;
+    }
+    if (nrdSpecHit > 0.0) {
+        nrd.specHitSum += nrdSpecHit;
+        nrd.specHitCount += 1.0;
     }
     return L;
 }
@@ -412,12 +606,13 @@ void main() {
     uint pixelIndex = dispatchIndex.y * dimensions.x + dispatchIndex.x;
     ConstPtr<PackedPathSegment> queue = ConstPtr<PackedPathSegment>(pc.pathQueueAddr);
     float3 frameRadiance = float3(0.0, 0.0, 0.0);
+    NrdSignal nrd = {};
     uint recordIndex = pixelIndex;
     for (uint leaf = 0u; leaf < MAX_PATH_SEGMENTS; ++leaf) {
         PackedPathSegment packed = queue[recordIndex];
         PathSegment segment = unpackPathSegment(packed);
         for (uint s = 0u; s < spp; ++s) {
-            frameRadiance += tracePath(segment, uint2(pix), s + leaf * spp);
+            frameRadiance += tracePath(segment, uint2(pix), pixelIndex, s + leaf * spp, nrd);
         }
         if (packed.nextRecord == PATH_NO_NEXT) {
             break;
@@ -433,4 +628,13 @@ void main() {
     // white as white, so it costs nothing visible.
     float3 stored = frameRadiance * (worldPush.preExposure / float(spp));
     outImage[pix] = float4(clamp(stored, float3(0.0), float3(HALF_MAX)), 1.0);
+    // Raw NRD split signals at render resolution, pre-exposed to match the trace color. Raw hit
+    // distances stay in world units; RtNrd's prepare pass normalizes them against viewZ.
+    float nrdScale = worldPush.preExposure / float(spp);
+    float diffHit = nrd.diffHitCount > 0.0 ? nrd.diffHitSum / nrd.diffHitCount : 0.0;
+    float specHit = nrd.specHitCount > 0.0 ? nrd.specHitSum / nrd.specHitCount : 0.0;
+    nrdDiffSignal[pix] = float4(clamp(nrd.diffRadiance * nrdScale, float3(0.0), float3(HALF_MAX)), diffHit);
+    nrdSpecSignal[pix] = float4(clamp(nrd.specRadiance * nrdScale, float3(0.0), float3(HALF_MAX)), specHit);
+    nrdShadowTerm[pix] = float4(clamp(nrd.shadowTermSum * nrdScale, float3(0.0), float3(HALF_MAX)), 0.0);
+    nrdPenumbra[pix] = nrd.penumbra;
 }

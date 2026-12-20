@@ -274,6 +274,19 @@ public void writeGuides(int2 pix, float3 primaryDir, float2 jndc, float2 size, f
         motion = float2(0.0, 0.0);
     }
 
+    // Linear positive view-space depth for NRD: project the primary hit (camera-relative, camera at the
+    // origin) onto the camera's forward axis. Sky uses the far guide point, landing far beyond any
+    // denoiser's denoisingRange so NRD treats it as unoccluded sky.
+    float4 nearCenter = mul(worldPush.invViewProj, float4(0.0, 0.0, 1.0, 1.0));
+    float4 farCenter = mul(worldPush.invViewProj, float4(0.0, 0.0, 0.0, 1.0));
+    float3 viewForward = normalize(farCenter.xyz / farCenter.w - nearCenter.xyz / nearCenter.w);
+    // Sky uses the far guide point (rd * 1e6); keep it at a fixed large viewZ instead of its projection
+    // so grazing sky rays cannot land back inside the denoiser's depth range.
+    float viewZ = length(gv_hitCamRel) > 5.0e5
+            ? 1.0e6
+            : max(dot(gv_hitCamRel, viewForward), 1.0e-3);
+    gViewZ[pix] = viewZ;
+
     // Guide buffers: first-hit or coherently replaced attributes consumed by the denoiser/DLSS-RR.
     gNormal[pix] = float4(gv_normal, gv_rough);
     gAlbedo[pix] = float4(gv_albedo, gv_emissive ? 1.0 : 0.0);

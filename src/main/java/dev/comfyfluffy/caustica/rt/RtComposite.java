@@ -247,6 +247,19 @@ public final class RtComposite {
     private RtImage gMotion;
     private RtImage gSpecAlbedo;
     private RtImage gSpecMotion;
+    // NRD screen-space denoiser inputs/outputs (render res): raw diffuse/specular signals written by
+    // world.rgen (converted in place by the NRD prepare pass) and linear view-space depth.
+    private RtImage nrdDiffSignal;
+    private RtImage nrdSpecSignal;
+    private RtImage gViewZ;
+    // SIGMA shadow split: unshadowed primary celestial direct term and penumbra radius (render res).
+    private RtImage nrdShadowTerm;
+    private RtImage nrdPenumbra;
+    // NRD runtime instance; non-null only while the DLSS-SR path is active and NRD is the selected denoiser.
+    private RtNrd nrd;
+    // Whether the denoiser mode asked for NRD when output was last built, so switching between NRD and
+    // Off (same upscaler, no image reshape) still rebuilds the NRD instance.
+    private boolean nrdRequestedAtBuild;
     // Display-res RT image the display mapper reads: DLSS-RR (denoise+upscale), DLSS-SR (upscale only) or a
     // linear blit of `output` when neither upscaler is usable.
     private RtImage rrOutput;
@@ -649,6 +662,8 @@ public final class RtComposite {
                 }
             }
             ensureOutput(ctx, width, height);
+            // Optional Aftermath self-test (diagnostics.test-gpu-crash): once, after warm-up frames.
+            AftermathSelfTest.tick(ctx);
             // ensureOutput's rebuild path (only taken on resize/RR-setting change) already rebinds
             // displayPipeline's descriptor set; this covers the case ensureOutput early-returned but
             // hdrToneLut/lookLut may have been hot-swapped just above; setImages is a no-op if the bound
@@ -863,9 +878,39 @@ public final class RtComposite {
         worldPipeline.setExtraStorageImage(3, gMotion.view);
         worldPipeline.setExtraStorageImage(4, gSpecAlbedo.view);
         worldPipeline.setExtraStorageImage(5, gSpecMotion.view);
+        if (nrdDiffSignal != null && nrdSpecSignal != null && gViewZ != null) {
+            worldPipeline.setNrdSignalImages(nrdDiffSignal.view, nrdSpecSignal.view, gViewZ.view);
+        }
+        if (nrdShadowTerm != null && nrdPenumbra != null) {
+            worldPipeline.setNrdShadowImages(nrdShadowTerm.view, nrdPenumbra.view);
+        }
     }
 
     private void destroyGuideImages() {
+        if (nrd != null) {
+            nrd.destroy();
+            nrd = null;
+        }
+        if (nrdDiffSignal != null) {
+            nrdDiffSignal.destroy();
+            nrdDiffSignal = null;
+        }
+        if (nrdSpecSignal != null) {
+            nrdSpecSignal.destroy();
+            nrdSpecSignal = null;
+        }
+        if (gViewZ != null) {
+            gViewZ.destroy();
+            gViewZ = null;
+        }
+        if (nrdShadowTerm != null) {
+            nrdShadowTerm.destroy();
+            nrdShadowTerm = null;
+        }
+        if (nrdPenumbra != null) {
+            nrdPenumbra.destroy();
+            nrdPenumbra = null;
+        }
         if (gNormal != null) {
             gNormal.destroy();
             gNormal = null;
@@ -896,6 +941,11 @@ public final class RtComposite {
         }
     }
 
+    /** Whether the denoiser selector asks for NRD (REBLUR on the DLSS-SR path). */
+    private static boolean nrdRequested() {
+        return CausticaConfig.Rt.Denoiser.MODE.value() == CausticaConfig.Rt.Denoiser.MODE_NRD;
+    }
+
     private static int selectUpscaler() {
         if (RtDlssRr.enabled() && !RtDlssRr.INSTANCE.hasFailed()) {
             return UPSCALER_RR;
@@ -916,7 +966,8 @@ public final class RtComposite {
                 && displayImage != null && hdrDisplayImage != null && rrOutput != null
                 && bloomLevels.length > 0 && exposure.ready()
                 && displayW == width && displayH == height
-                && renderSizeUpscaler == upscaler && renderSizeUpscalerQuality == upscalerQuality) {
+                && renderSizeUpscaler == upscaler && renderSizeUpscalerQuality == upscalerQuality
+                && nrdRequestedAtBuild == nrdRequested()) {
             return;
         }
         ctx.waitIdle(); // resize is rare; no in-flight frame may use the old image/descriptor
@@ -995,8 +1046,26 @@ public final class RtComposite {
         gMotion = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16_SFLOAT, "guide motion " + renderW + "x" + renderH);
         gSpecAlbedo = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "guide specular albedo " + renderW + "x" + renderH);
         gSpecMotion = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16_SFLOAT, "guide specular motion " + renderW + "x" + renderH);
+        // NRD fallback buffers (render res): raw diffuse/specular trace split + linear view-space depth.
+        nrdDiffSignal = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "NRD diffuse signal " + renderW + "x" + renderH);
+        nrdSpecSignal = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "NRD specular signal " + renderW + "x" + renderH);
+        gViewZ = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R32_SFLOAT, "guide view depth " + renderW + "x" + renderH);
+        nrdShadowTerm = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "NRD shadow term " + renderW + "x" + renderH);
+        nrdPenumbra = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16_SFLOAT, "NRD shadow penumbra " + renderW + "x" + renderH);
         // Display-res RT image the display mapper reads. Always present (DLSS-RR target, or blit-upscale fallback).
         rrOutput = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-RR output " + width + "x" + height);
+        nrdRequestedAtBuild = nrdRequested();
+        nrd = null;
+        if (nrdRequestedAtBuild && renderSizeUpscaler == UPSCALER_SR) {
+            try {
+                nrd = RtNrd.create(ctx, renderW, renderH, nrdDiffSignal, nrdSpecSignal, gViewZ, gNormal, gMotion,
+                        gAlbedo, nrdShadowTerm, nrdPenumbra, output);
+                CausticaMod.LOGGER.info("NRD denoiser active on DLSS-SR path ({}x{})", renderW, renderH);
+            } catch (Throwable t) {
+                nrd = null;
+                CausticaMod.LOGGER.warn("NRD unavailable; DLSS-SR path falls back to the raw trace: {}", t.getMessage());
+            }
+        }
         exposure.ensureResources(ctx);
 
         mvHasPrev = false; // recreated images -> first MV frame is zero
@@ -1106,7 +1175,9 @@ public final class RtComposite {
             if (waterWaves()) {
                 flags |= 0b10000; // animated water wave normals
             }
-
+            if (nrd != null) {
+                flags |= 0b100000; // NRD SIGMA shadow split (world_core.FLAG_NRD_SHADOW_SPLIT)
+            }
             // Water parameters: camera-biome tint plus wrapped animation time. Per-water-body tint
             // comes from the primitive; this is the fallback for a camera already inside the medium.
             float wtr = 0.25f, wtg = 0.46f, wtb = 0.9f; // neutral ocean-ish default if no level/biome
@@ -1238,6 +1309,27 @@ public final class RtComposite {
                 active.trace(cmd, renderW, renderH, pushConstants, 1);
             }
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // RT writes visible to DLSS reads
+            // NRD fallback denoise for the DLSS-SR path (Ray Reconstruction off): convert the raw
+            // diffuse/specular split into NRD inputs, run REBLUR, then rebuild the trace color from the
+            // denoised outputs. RR performs its own denoising and never runs this.
+            if (renderSizeUpscaler == UPSCALER_SR && nrd != null) {
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "NRD prepare");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.nrdPrepare")) {
+                    nrd.prepare(cmd);
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "NRD denoise");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.nrdDenoise")) {
+                    nrd.denoise(cmd, frameProjection, frameViewRotation, jitterX / renderW, jitterY / renderH,
+                            mvCamDeltaX, mvCamDeltaY, mvCamDeltaZ);
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "NRD composite");
+                     RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.nrdComposite")) {
+                    nrd.composite(cmd, RtNrd.DENOISING_RANGE);
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+            }
             // DLSS-RR denoise + upscale. The RT pass wrote noisy color (render res) + guides;
             // RR reads them and writes the display-res denoised result straight into rrOutput.
             if (renderSizeUpscaler == UPSCALER_RR

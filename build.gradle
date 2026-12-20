@@ -370,6 +370,98 @@ def bundleNgxNatives = tasks.register("bundleNgxNatives") {
 
 sourceSets.main.resources.srcDir(files(ngxNativeGenRoot).builtBy(bundleNgxNatives))
 
+// NVIDIA Real-Time Denoisers runtime (NRD.dll / libNRD.so). Bundled only when NRD_SDK points at an
+// NRD SDK (source or binary distribution); without it the build still succeeds and the mod simply
+// leaves the NRD denoiser disabled at runtime.
+def nrdNativeGenRoot = layout.buildDirectory.dir("generated/nrd-native")
+def nrdSdkRootProvider = providers.environmentVariable("NRD_SDK").map { file(it) }
+def nrdNativeCandidates = [
+	"windows-x64": ["_Bin/Release/NRD.dll", "NRD.dll", "bin/windows-x64/NRD.dll", "lib/Windows_x86_64/NRD.dll"],
+	"linux-x64": ["_Bin/Release/libNRD.so", "libNRD.so", "bin/linux-x64/libNRD.so", "lib/Linux_x86_64/libNRD.so"]
+]
+def bundleNrdNative = tasks.register("bundleNrdNative") {
+	group = "build"
+	description = "Bundles the NRD runtime library into the mod resources when NRD_SDK is set."
+	outputs.dir(nrdNativeGenRoot)
+	outputs.upToDateWhen { false }
+	doLast {
+		delete(nrdNativeGenRoot)
+		def outRoot = nrdNativeGenRoot.get().asFile
+		outRoot.mkdirs()
+		def sdk = nrdSdkRootProvider.orNull
+		if (sdk == null) {
+			logger.warn("NRD_SDK is not set; NRD runtime is not bundled and the NRD denoiser stays disabled.")
+			return
+		}
+		def copied = []
+		nrdNativeCandidates.each { platform, candidates ->
+			def source = candidates.collect { new File(sdk, it.toString()) }.find { it.isFile() }
+			if (source == null) {
+				logger.warn("NRD library for ${platform} not found under ${sdk}; skipping.")
+				return
+			}
+			copy {
+				from source
+				into new File(outRoot, "caustica/natives/${platform}")
+			}
+			copied += "${platform}: ${source}"
+		}
+		if (copied.isEmpty()) {
+			logger.warn("No NRD runtime libraries found under ${sdk}; NRD denoiser stays disabled.")
+		} else {
+			logger.lifecycle("Bundled NRD runtime: ${copied.join(', ')}")
+		}
+	}
+}
+
+sourceSets.main.resources.srcDir(files(nrdNativeGenRoot).builtBy(bundleNrdNative))
+
+// NVIDIA Nsight Aftermath runtime (GFSDK_Aftermath_Lib.x64.dll / .so) for GPU crash dumps. Bundled
+// when AFTERMATH_SDK points at an extracted Nsight Aftermath SDK; without it the build still succeeds
+// and the mod simply runs without Aftermath crash dumps (the VK_EXT_device_fault report stays).
+def aftermathNativeGenRoot = layout.buildDirectory.dir("generated/aftermath-native")
+def aftermathSdkRootProvider = providers.environmentVariable("AFTERMATH_SDK").map { file(it) }
+def aftermathNativeCandidates = [
+	"windows-x64": ["lib/x64/GFSDK_Aftermath_Lib.x64.dll", "GFSDK_Aftermath_Lib.x64.dll", "bin/windows-x64/GFSDK_Aftermath_Lib.x64.dll"],
+	"linux-x64": ["lib/x64/libGFSDK_Aftermath_Lib.x64.so", "lib/libGFSDK_Aftermath_Lib.x64.so", "libGFSDK_Aftermath_Lib.x64.so"]
+]
+def bundleAftermathNative = tasks.register("bundleAftermathNative") {
+	group = "build"
+	description = "Bundles the Nsight Aftermath runtime library into the mod resources when AFTERMATH_SDK is set."
+	outputs.dir(aftermathNativeGenRoot)
+	outputs.upToDateWhen { false }
+	doLast {
+		delete(aftermathNativeGenRoot)
+		def outRoot = aftermathNativeGenRoot.get().asFile
+		outRoot.mkdirs()
+		def sdk = aftermathSdkRootProvider.orNull
+		if (sdk == null) {
+			logger.warn("AFTERMATH_SDK is not set; Nsight Aftermath runtime is not bundled and GPU crash dumps stay disabled.")
+			return
+		}
+		def copied = []
+		aftermathNativeCandidates.each { platform, candidates ->
+			def source = candidates.collect { new File(sdk, it.toString()) }.find { it.isFile() }
+			if (source == null) {
+				logger.warn("Aftermath library for ${platform} not found under ${sdk}; skipping.")
+				return
+			}
+			copy {
+				from source
+				into new File(outRoot, "caustica/natives/${platform}")
+			}
+			copied += "${platform}: ${source}"
+		}
+		if (copied.isEmpty()) {
+			logger.warn("No Aftermath runtime libraries found under ${sdk}; GPU crash dumps stay disabled.")
+		} else {
+			logger.lifecycle("Bundled Aftermath runtime: ${copied.join(', ')}")
+		}
+	}
+}
+
+sourceSets.main.resources.srcDir(files(aftermathNativeGenRoot).builtBy(bundleAftermathNative))
+
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
 }

@@ -115,6 +115,19 @@ public VisibilityResult visibility(float3 origin, float3 dir, float tmax) {
     return result;
 }
 
+// Distance from origin to the nearest opaque occluder along a shadow direction, or -1 if unoccluded.
+// Used only for NRD SIGMA's penumbra input (one extra ray per pixel per frame). Same SBT_SHADOW records
+// as visibility(), but without SkipClosestHit so the marker-aware world.rchit can record RayTCurrent;
+// translucent/water/cutout any-hits treat the payload exactly like a shadow ray.
+public float shadowHitDistance(float3 origin, float3 dir, float tmax) {
+    Payload p = makeShadowPayload();
+    p.flags = PAYLOAD_PENUMBRA_RAY;
+    p.hitT = -1.0;
+    TraceRay(topLevelAS, 0u, CULL_SECONDARY, SBT_SHADOW, SBT_STRIDE_BUCKET, MISS_GUIDE,
+             makeRay(origin, RAY_TMIN, dir, tmax), p);
+    return p.hitT;
+}
+
 // `valid` is false when the point projects behind the previous camera, where the perspective divide
 // would otherwise manufacture an arbitrarily large NDC. Mirror images reach that case easily: a virtual
 // image sits as far behind the reflector as the source is in front, so a reflection seen at a grazing

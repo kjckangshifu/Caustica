@@ -46,6 +46,7 @@ public final class RtDlssFg {
     private boolean dynamicProbingDown;
     private int dynamicProbeCooldown = 2;
     private int dynamicProbeBackoff = 8;
+    private double loggedDynamicTarget = -1.0;
     private long backbufferFrameId;
 
     private int featureWidth = -1;
@@ -71,13 +72,21 @@ public final class RtDlssFg {
         return CausticaConfig.Rt.Fg.MULTI_FRAME_COUNT.value() == 0;
     }
 
-    /** Upper bound used both by the dynamic controller and its swapchain-image reservation. */
+    /**
+     * Upper bound used both by the dynamic controller and its swapchain-image reservation. Dynamic mode
+     * reserves this count up front by design: runtime multiplier changes then only change how many
+     * generated frames each rendered frame produces, never the swapchain image count or the feature.
+     */
     public int dynamicMaxGeneratedFrames() {
         int driverMax = multiFrameCountMax > 0 ? multiFrameCountMax : DYNAMIC_MAX_GENERATED_FRAMES;
         return Math.min(DYNAMIC_MAX_GENERATED_FRAMES, Math.max(1, driverMax));
     }
 
-    /** Generated-frame count the swapchain must reserve, including the dynamic maximum. */
+    /**
+     * Generated-frame count the swapchain must reserve. Dynamic mode (0) reserves the dynamic maximum so
+     * adaptive multiplier changes never reconfigure the swapchain; fixed multipliers reserve only their own
+     * budget (a fixed change through Video Settings still invalidates the surface configuration).
+     */
     public int reservedGeneratedFrames() {
         int requested = CausticaConfig.Rt.Fg.MULTI_FRAME_COUNT.value();
         if (requested == 0) {
@@ -103,6 +112,7 @@ public final class RtDlssFg {
         dynamicProbingDown = false;
         dynamicProbeCooldown = 2;
         dynamicProbeBackoff = 8;
+        loggedDynamicTarget = -1.0;
     }
 
     /**
@@ -122,6 +132,11 @@ public final class RtDlssFg {
         double target = dynamicTargetFps();
         if (target <= 1.0) {
             return;
+        }
+        if (Math.abs(target - loggedDynamicTarget) > 0.01) {
+            loggedDynamicTarget = target;
+            CausticaMod.LOGGER.info("DLSS-FG: dynamic MFG target = {} fps ({}; max {} generated frames)",
+                    String.format(java.util.Locale.ROOT, "%.1f", target), dynamicTargetSource(), max);
         }
         double measured = realFps + generatedFps;
         if (measured < target * 0.97) {
@@ -159,10 +174,31 @@ public final class RtDlssFg {
         }
     }
 
-    private static double dynamicTargetFps() {
+    /**
+     * Target used by the dynamic controller and passed to DLSSG as {@code DLSSG.TargetFrameRate}.
+     * Mirrors Streamline's native Dynamic MFG semantics: 0 follows the active display's refresh rate,
+     * a custom FPS applies only while V-Sync is off, and with V-Sync on the refresh rate is always used.
+     */
+    public static double dynamicTargetFps() {
         Minecraft minecraft = Minecraft.getInstance();
         VideoMode mode = minecraft.getWindow().getActiveVideoMode();
-        return mode != null && mode.getRefreshRate() > 1.0 ? mode.getRefreshRate() : 60.0;
+        double refresh = mode != null && mode.getRefreshRate() > 1.0 ? mode.getRefreshRate() : 60.0;
+        int custom = CausticaConfig.Rt.Fg.DYNAMIC_TARGET_FPS.value();
+        if (custom <= 0 || minecraft.options.enableVsync().get()) {
+            return refresh;
+        }
+        return custom;
+    }
+
+    private static String dynamicTargetSource() {
+        int custom = CausticaConfig.Rt.Fg.DYNAMIC_TARGET_FPS.value();
+        if (custom <= 0) {
+            return "auto: display refresh rate";
+        }
+        if (Minecraft.getInstance().options.enableVsync().get()) {
+            return "display refresh rate: V-Sync ignores custom " + custom + " fps";
+        }
+        return "custom " + custom + " fps";
     }
 
     public boolean isReady() {

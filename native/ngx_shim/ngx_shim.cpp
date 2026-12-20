@@ -209,8 +209,8 @@ NGX_SHIM_EXPORT int ngxshim_query_optimal(unsigned int displayWidth, unsigned in
 
 // Creates a DLSS feature. cmd must be an open, recording command buffer.
 // renderPreset is an NVSDK_NGX_DLSS_Hint_Render_Preset value (0 = let the DLL
-// choose its per-mode default; 11 = Preset K, the transformer model). Returns an
-// opaque feature pointer, or NULL on failure (see ngxshim_last_result).
+// choose its per-mode default; 10..13 = Presets J/K/L/M, the transformer family).
+// Returns an opaque feature pointer, or NULL on failure (see ngxshim_last_result).
 NGX_SHIM_EXPORT void* ngxshim_create_dlss(VkCommandBuffer cmd,
                                           unsigned int renderWidth, unsigned int renderHeight,
                                           unsigned int displayWidth, unsigned int displayHeight,

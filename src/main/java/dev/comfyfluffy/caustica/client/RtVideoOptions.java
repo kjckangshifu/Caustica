@@ -28,13 +28,15 @@ import net.minecraft.network.chat.Component;
  *
  * <p>Only settings the renderer re-reads per-frame are exposed here — toggles that would require a device or
  * buffer-pool rebuild (worker threads, OMM, max-entity capacities, PBR material flags) are intentionally
- * left to the {@code -Dcaustica.*} startup surface. DLSS-RR quality and preset are the exception: the
+ * left to the {@code -Dcaustica.*} startup surface. DLSS quality and presets are the exception: the
  * render resolution is queried from NGX for the chosen quality mode on every resize (see
- * {@code RtDlssRr.queryOptimalRenderSize}), and the RR feature itself is recreated live whenever
- * {@code quality} or {@code preset} changes (see {@code RtDlssRr.ensureFeature}), so both are safe to expose here.
+ * {@code RtDlssRr.queryOptimalRenderSize}), and the RR and SR features are recreated live whenever
+ * their {@code quality} or {@code preset} changes (see {@code RtDlssRr.ensureFeature} and
+ * {@code RtDlssSr.ensureFeature}), so both are safe to expose here.
  */
 public final class RtVideoOptions {
     private static OptionInstance<Integer> frameGenerationMultiOption;
+    private static OptionInstance<Integer> frameGenerationTargetOption;
 
     private RtVideoOptions() {
     }
@@ -49,6 +51,7 @@ public final class RtVideoOptions {
      */
     public static OptionInstance<?>[] runtimeOptions() {
         frameGenerationMultiOption = null;
+        frameGenerationTargetOption = null;
         List<OptionInstance<?>> options = new ArrayList<>(List.of(
             exposureMode(),
             manualEv(),
@@ -58,8 +61,10 @@ public final class RtVideoOptions {
             entities(),
             particles(),
             waterWaves(),
+            denoiser(),
             dlssQuality(),
-            dlssPreset()
+            dlssPreset(),
+            dlssSrPreset()
         ));
         try {
             RtDlssFg.INSTANCE.probeAvailabilityOnce();
@@ -71,6 +76,8 @@ public final class RtVideoOptions {
             if (RtDlssFg.INSTANCE.multiFrameCountMax() > 1) {
                 frameGenerationMultiOption = frameGenerationMulti(RtDlssFg.INSTANCE.multiFrameCountMax());
                 options.add(frameGenerationMultiOption);
+                frameGenerationTargetOption = frameGenerationTarget();
+                options.add(frameGenerationTargetOption);
             }
         }
         if (RtDeviceBringup.reflexEnabled()) {
@@ -99,12 +106,19 @@ public final class RtVideoOptions {
     }
 
     public static void refreshFrameGenerationControls(OptionsList list) {
-        if (frameGenerationMultiOption == null) {
-            return;
+        boolean enabled = CausticaConfig.Rt.Fg.ENABLED.value();
+        if (frameGenerationMultiOption != null) {
+            AbstractWidget widget = list.findOption(frameGenerationMultiOption);
+            if (widget != null) {
+                widget.active = enabled;
+            }
         }
-        AbstractWidget widget = list.findOption(frameGenerationMultiOption);
-        if (widget != null) {
-            widget.active = CausticaConfig.Rt.Fg.ENABLED.value();
+        if (frameGenerationTargetOption != null) {
+            AbstractWidget widget = list.findOption(frameGenerationTargetOption);
+            if (widget != null) {
+                // The target only applies to Dynamic MFG; grey it out for fixed multipliers.
+                widget.active = enabled && CausticaConfig.Rt.Fg.MULTI_FRAME_COUNT.value() == 0;
+            }
         }
     }
 
@@ -150,7 +164,22 @@ public final class RtVideoOptions {
                 // Dynamic mode reserves the maximum supported count up front; fixed values still need
                 // the swapchain resized to their image budget before the next frame uses it.
                 Minecraft.getInstance().invalidateSurfaceConfiguration();
+                refreshFrameGenerationControls();
             });
+    }
+
+    private static OptionInstance<Integer> frameGenerationTarget() {
+        IntSetting setting = CausticaConfig.Rt.Fg.DYNAMIC_TARGET_FPS;
+        return new OptionInstance<>(
+            "caustica.options.rt.frameGenerationTarget",
+            OptionInstance.cachedConstantTooltip(
+                Component.translatable("caustica.options.rt.frameGenerationTarget.tooltip")),
+            (caption, fps) -> fps == 0
+                ? Component.translatable("caustica.options.rt.frameGenerationTarget.auto")
+                : Component.literal(fps + " FPS"),
+            new OptionInstance.IntRange(0, 500),
+            Math.clamp(setting.value(), 0, 500),
+            setting::set);
     }
 
     private static OptionInstance<Boolean> reflex() {
@@ -258,6 +287,21 @@ public final class RtVideoOptions {
         return bool("caustica.options.rt.waterWaves", CausticaConfig.Rt.Composite.WATER_WAVES);
     }
 
+    private static OptionInstance<Integer> denoiser() {
+        IntSetting setting = CausticaConfig.Rt.Denoiser.MODE;
+        List<Integer> steps = CausticaConfig.Rt.Denoiser.MODE_STEPS;
+        int initialMode = steps.contains(setting.value()) ? setting.value() : CausticaConfig.Rt.Denoiser.MODE_RR;
+        int initialPosition = steps.indexOf(initialMode);
+        return new OptionInstance<>(
+            "caustica.options.rt.denoiser",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.denoiser.tooltip")),
+            (caption, position) -> Options.genericValueLabel(caption,
+                    Component.translatable("caustica.options.rt.denoiser." + steps.get(position))),
+            new OptionInstance.IntRange(0, steps.size() - 1),
+            initialPosition,
+            position -> setting.set(steps.get(position)));
+    }
+
     private static OptionInstance<Integer> dlssQuality() {
         IntSetting setting = CausticaConfig.Rt.DlssRr.QUALITY;
         List<Integer> steps = CausticaConfig.Rt.DlssRr.QUALITY_STEPS;
@@ -282,6 +326,19 @@ public final class RtVideoOptions {
             OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.dlssPreset.tooltip")),
             // Enum/CycleButton already renders the caption (DisplayState.NAME_AND_VALUE); return only the value.
             (caption, preset) -> Component.translatable("caustica.options.rt.dlssPreset." + preset),
+            new OptionInstance.Enum<>(steps, Codec.INT),
+            initialPreset,
+            setting::set);
+    }
+
+    private static OptionInstance<Integer> dlssSrPreset() {
+        IntSetting setting = CausticaConfig.Rt.DlssSr.PRESET;
+        List<Integer> steps = CausticaConfig.Rt.DlssSr.PRESET_STEPS;
+        int initialPreset = steps.contains(setting.value()) ? setting.value() : 0;
+        return new OptionInstance<>(
+            "caustica.options.rt.dlssSrPreset",
+            OptionInstance.cachedConstantTooltip(Component.translatable("caustica.options.rt.dlssSrPreset.tooltip")),
+            (caption, preset) -> Component.translatable("caustica.options.rt.dlssSrPreset." + preset),
             new OptionInstance.Enum<>(steps, Codec.INT),
             initialPreset,
             setting::set);

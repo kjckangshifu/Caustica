@@ -1,49 +1,57 @@
 {
 	"caustica.options.rt.header": "Ray tracing",
-
 	"caustica.options.rt.exposureMode": "Esposizione",
 	"caustica.options.rt.exposureMode.tooltip": "Come l'immagine con ray tracing viene mappata sulla luminosità del display. Auto si adatta alla luminanza della scena; Manuale usa direttamente il valore di esposizione.",
 	"caustica.options.rt.exposureMode.auto": "Auto",
 	"caustica.options.rt.exposureMode.manual": "Manuale",
-
 	"caustica.options.rt.manualEv": "Esposizione EV",
 	"caustica.options.rt.manualEv.tooltip": "Compensazione dell'esposizione in stop. In Manuale è l'esposizione fissa. In Auto sposta l'esposizione automatica rendendola più chiara o più scura.",
-
 	"caustica.options.rt.spp": "Campioni per pixel",
 	"caustica.options.rt.spp.tooltip": "Campioni di path tracing presi per pixel in ogni fotogramma. Valori più alti sono più puliti, ma più esigenti.",
-
 	"caustica.options.rt.maxBounces": "Rimbalzi del percorso",
 	"caustica.options.rt.maxBounces.tooltip": "Numero massimo di rimbalzi secondari del path tracing dopo il primo colpo. Valori più alti catturano più luce indiretta, ma costano di più.",
-
 	"caustica.options.rt.entities": "Entità con ray tracing",
 	"caustica.options.rt.entities.tooltip": "Include entità ed entità blocco nella scena con ray tracing.",
-
 	"caustica.options.rt.particles": "Particelle con ray tracing",
 	"caustica.options.rt.particles.tooltip": "Disegna le particelle come billboard dei raggi della telecamera nella scena tracciata.",
-
 	"caustica.options.rt.glow": "Contorno luminoso entità",
 	"caustica.options.rt.glow.tooltip": "Disegna il contorno vanilla dell'effetto Luminescenza (attraverso i muri) attorno alle entità luminose.",
-
 	"caustica.options.rt.waterWaves": "Acqua animata",
 	"caustica.options.rt.waterWaves.tooltip": "Anima le normali della superficie dell'acqua per riflessi di onde in movimento.",
-
 	"caustica.options.rt.hdr": "Uscita HDR",
 	"caustica.options.rt.hdr.tooltip": "Presenta in HDR (ST.2084/PQ) invece che in SDR, quando il display lo supporta. Ha effetto dopo il riavvio del gioco.",
-
 	"caustica.options.rt.hdrPaperWhite": "Bianco carta HDR",
 	"caustica.options.rt.hdrPaperWhite.tooltip": "Luminosità assoluta (in nit) a cui viene mappata la luminosità della scena equivalente a SDR su un display HDR.",
-
 	"caustica.options.rt.hdrPeak": "Luminosità di picco HDR",
 	"caustica.options.rt.hdrPeak.tooltip": "Luminosità assoluta (in nit) verso cui sfumano le alte luci. Impostala sulla luminosità HDR di picco del display.",
-
 	"caustica.options.rt.dlssQuality": "Qualità DLSS",
-	"caustica.options.rt.dlssQuality.tooltip": "Modalità qualità di DLSS Ray Reconstruction. Le modalità di qualità inferiore renderizzano meno pixel e fanno un upscaling più aggressivo per aumentare il framerate; le modalità di qualità superiore renderizzano più pixel per un'immagine più nitida. Influisce sull'immagine solo quando DLSS Ray Reconstruction è attivo.",
+	"caustica.options.rt.dlssQuality.tooltip": "Modalità qualità DLSS condivisa da Ray Reconstruction e dal fallback Super Resolution. Le modalità di qualità inferiore renderizzano meno pixel e fanno un upscaling più aggressivo per aumentare il framerate; le modalità di qualità superiore renderizzano più pixel per un'immagine più nitida.",
 	"caustica.options.rt.dlssQuality.3": "Prestazioni ultra",
 	"caustica.options.rt.dlssQuality.0": "Prestazioni",
 	"caustica.options.rt.dlssQuality.1": "Bilanciata",
 	"caustica.options.rt.dlssQuality.2": "Qualità",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
+	"caustica.options.rt.dlssPreset": "Preset DLSS-RR",
+	"caustica.options.rt.dlssPreset.tooltip": "Preset del modello Ray Reconstruction. Predefinito lascia scegliere al driver; D seleziona il modello transformer, E l'ultimo modello transformer (necessario per le guide di profondità di campo) e F il modello RR2 predefinito.",
+	"caustica.options.rt.dlssPreset.0": "Predefinito",
+	"caustica.options.rt.dlssPreset.4": "Preset D",
+	"caustica.options.rt.dlssPreset.5": "Preset E",
+	"caustica.options.rt.dlssPreset.6": "Preset F",
+	"caustica.options.rt.dlssSrPreset": "Preset DLSS-SR",
+	"caustica.options.rt.dlssSrPreset.tooltip": "Preset Super Resolution per il fallback usato quando Ray Reconstruction è disattivato o non disponibile. Auto lascia al runtime DLSS la scelta del preset predefinito per modalità (DLSS 310.x usa il preset M per Prestazioni, L per Prestazioni ultra e K negli altri casi); J, K, L e M applicano il preset scelto a tutte le modalità. Non ha effetto mentre Ray Reconstruction è attivo.",
+	"caustica.options.rt.dlssSrPreset.0": "Auto",
+	"caustica.options.rt.dlssSrPreset.10": "Preset J",
+	"caustica.options.rt.dlssSrPreset.11": "Preset K",
+	"caustica.options.rt.dlssSrPreset.12": "Preset L",
+	"caustica.options.rt.dlssSrPreset.13": "Preset M",
+	"caustica.options.rt.denoiser": "Denoiser",
+	"caustica.options.rt.denoiser.tooltip": "Come viene denoizzata l'immagine ray tracing. DLSS Ray Reconstruction denoizza e ridimensiona in un unico passaggio. NVIDIA NRD esegue REBLUR (diffuso + speculare) e SIGMA (ombre di sole/luna) sul percorso DLSS Super Resolution (Ray Reconstruction disattivato) e richiede il runtime NRD fornito. Disattivato salta la denoizzazione e ridimensiona il risultato grezzo.",
+	"caustica.options.rt.denoiser.0": "DLSS Ray Reconstruction",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "Disattivato",
+	"caustica.options.rt.frameGenerationTarget": "Obiettivo MFG dinamico",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "Frequenza fotogrammi mirata dall'MFG dinamico. Automatico segue la frequenza di aggiornamento del display. Un obiettivo personalizzato si applica solo con V-Sync disattivato; con V-Sync attivo si usa sempre la frequenza di aggiornamento del display. Usato solo quando il moltiplicatore di generazione fotogrammi è impostato su MFG dinamico.",
+	"caustica.options.rt.frameGenerationTarget.auto": "Automatico (frequenza di aggiornamento)",
 	"caustica.options.rt.debugView": "Vista di debug",
 	"caustica.options.rt.debugView.tooltip": "Visualizza un buffer intermedio del ray tracing invece dell'immagine finale.",
 	"caustica.options.rt.debugView.0": "Disattivato",

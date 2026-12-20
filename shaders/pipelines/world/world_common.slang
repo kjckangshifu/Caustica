@@ -179,6 +179,10 @@ public static const uint PAYLOAD_SHOW_CELESTIAL = 4u;
 // Set by world.rchit on a terrain hit whose prim carries TERRAIN_PRIM_IN_LIGHT_BUFFER: this emitter is
 // RIS-sampled, so raygen gates its direct-hit emission on diffuse continuation rays (no double count).
 public static const uint PAYLOAD_EMITTER_IN_LIST = 128u;
+// Marks a SIGMA penumbra ray (shadowHitDistance): world.rchit records the distance to the nearest opaque
+// occluder and returns, and world.rahit treats it exactly like a shadow ray (pass through translucent/water,
+// alpha-test cutout). Never set on radiance or ordinary visibility payloads.
+public static const uint PAYLOAD_PENUMBRA_RAY = 256u;
 // Set by world.rchit on any dielectric hit (water or glass/ice): true when the incoming ray travels
 // against the prim's outward face normal (entering the volume), false when it exits. Derived from face
 // orientation rather than toggled, so a stray or missing face cannot corrupt the medium for the rest of

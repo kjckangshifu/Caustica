@@ -1,49 +1,57 @@
 {
 	"caustica.options.rt.header": "Raytracing",
-
 	"caustica.options.rt.exposureMode": "Belichtung",
 	"caustica.options.rt.exposureMode.tooltip": "Wie das Raytracing-Bild auf die Anzeigehelligkeit abgebildet wird. Automatisch passt sich der Szenenhelligkeit an; Manuell verwendet den Belichtungswert direkt.",
 	"caustica.options.rt.exposureMode.auto": "Automatisch",
 	"caustica.options.rt.exposureMode.manual": "Manuell",
-
 	"caustica.options.rt.manualEv": "Belichtung EV",
 	"caustica.options.rt.manualEv.tooltip": "Belichtungskorrektur in Blendenstufen. Im manuellen Modus ist dies die feste Belichtung. Im automatischen Modus verschiebt dies die automatische Belichtung heller oder dunkler.",
-
 	"caustica.options.rt.spp": "Samples pro Pixel",
 	"caustica.options.rt.spp.tooltip": "Pathtracing-Samples, die pro Pixel in jedem Frame genommen werden. Höhere Werte sind sauberer, aber anspruchsvoller.",
-
 	"caustica.options.rt.maxBounces": "Path-Bounces",
 	"caustica.options.rt.maxBounces.tooltip": "Maximale Anzahl sekundärer Pathtracing-Bounces nach dem Primärtreffer. Höhere Werte erfassen mehr indirektes Licht, kosten aber mehr Leistung.",
-
 	"caustica.options.rt.entities": "Raytracing-Entitäten",
 	"caustica.options.rt.entities.tooltip": "Entitäten und Blockentitäten in die Raytracing-Szene einbeziehen.",
-
 	"caustica.options.rt.particles": "Raytracing-Partikel",
 	"caustica.options.rt.particles.tooltip": "Zeichnet Partikel als Billboards entlang der Kamerastrahlen in der berechneten Szene.",
-
 	"caustica.options.rt.glow": "Leuchtkontur von Entitäten",
 	"caustica.options.rt.glow.tooltip": "Zeichnet die Vanilla-Kontur des Glowing-Effekts (durch Wände) um leuchtende Entitäten.",
-
 	"caustica.options.rt.waterWaves": "Animiertes Wasser",
 	"caustica.options.rt.waterWaves.tooltip": "Animiert Wasseroberflächen-Normalen für bewegte Wellenlichter.",
-
 	"caustica.options.rt.hdr": "HDR-Ausgabe",
 	"caustica.options.rt.hdr.tooltip": "Gibt, wenn der Bildschirm es unterstützt, in HDR (ST.2084/PQ) statt SDR aus. Wird nach einem Neustart des Spiels wirksam.",
-
 	"caustica.options.rt.hdrPaperWhite": "HDR Paper White",
 	"caustica.options.rt.hdrPaperWhite.tooltip": "Absolute Helligkeit (in Nits), auf die SDR-äquivalente Szenenhelligkeit auf einem HDR-Bildschirm abgebildet wird.",
-
 	"caustica.options.rt.hdrPeak": "HDR-Spitzenhelligkeit",
 	"caustica.options.rt.hdrPeak.tooltip": "Absolute Helligkeit (in Nits), auf die Highlights zulaufen. Stelle sie auf die Spitzenhelligkeit deines HDR-Bildschirms ein.",
-
 	"caustica.options.rt.dlssQuality": "DLSS-Qualität",
-	"caustica.options.rt.dlssQuality.tooltip": "Qualitätsmodus von DLSS Ray Reconstruction. Modi mit niedrigerer Qualität rendern weniger Pixel und skalieren aggressiver hoch, um höhere Frameraten zu erreichen; Modi mit höherer Qualität rendern mehr Pixel für ein schärferes Bild. Betrifft das Bild nur, wenn DLSS Ray Reconstruction aktiviert ist.",
+	"caustica.options.rt.dlssQuality.tooltip": "DLSS-Qualitätsmodus, gemeinsam genutzt von Ray Reconstruction und dem Super-Resolution-Fallback. Modi mit niedrigerer Qualität rendern weniger Pixel und skalieren aggressiver hoch, um höhere Frameraten zu erreichen; Modi mit höherer Qualität rendern mehr Pixel für ein schärferes Bild.",
 	"caustica.options.rt.dlssQuality.3": "Ultraleistung",
 	"caustica.options.rt.dlssQuality.0": "Leistung",
 	"caustica.options.rt.dlssQuality.1": "Ausgewogen",
 	"caustica.options.rt.dlssQuality.2": "Qualität",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
+	"caustica.options.rt.dlssPreset": "DLSS-RR-Preset",
+	"caustica.options.rt.dlssPreset.tooltip": "Modell-Preset für Ray Reconstruction. Standard lässt den Treiber wählen; D wählt das Transformer-Modell, E das neueste Transformer-Modell (erforderlich für Tiefenschärfe-Guides), F das Standard-RR2-Modell.",
+	"caustica.options.rt.dlssPreset.0": "Standard",
+	"caustica.options.rt.dlssPreset.4": "Preset D",
+	"caustica.options.rt.dlssPreset.5": "Preset E",
+	"caustica.options.rt.dlssPreset.6": "Preset F",
+	"caustica.options.rt.dlssSrPreset": "DLSS-SR-Preset",
+	"caustica.options.rt.dlssSrPreset.tooltip": "Super-Resolution-Preset für den Fallback, wenn Ray Reconstruction deaktiviert oder nicht verfügbar ist. Automatisch lässt die DLSS-Laufzeit ihr Standard-Preset pro Modus wählen (DLSS 310.x verwendet Preset M für Leistung, L für Ultraleistung und sonst K); J, K, L und M erzwingen das gewählte Preset für alle Modi. Hat keine Wirkung, solange Ray Reconstruction aktiv ist.",
+	"caustica.options.rt.dlssSrPreset.0": "Automatisch",
+	"caustica.options.rt.dlssSrPreset.10": "Preset J",
+	"caustica.options.rt.dlssSrPreset.11": "Preset K",
+	"caustica.options.rt.dlssSrPreset.12": "Preset L",
+	"caustica.options.rt.dlssSrPreset.13": "Preset M",
+	"caustica.options.rt.denoiser": "Entrauscher",
+	"caustica.options.rt.denoiser.tooltip": "Art der Entrauschung des Raytracing-Bildes. DLSS Ray Reconstruction entrauscht und skaliert in einem Durchgang hoch. NVIDIA NRD führt REBLUR (Diffus + Glanz) und SIGMA (Sonnen-/Mondschatten) auf dem DLSS-Super-Resolution-Pfad aus (Ray Reconstruction aus) und benötigt die mitgelieferte NRD-Laufzeit. Aus überspringt die Entrauschung und skaliert das rohe Raytracing-Ergebnis hoch.",
+	"caustica.options.rt.denoiser.0": "DLSS Ray Reconstruction",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "Aus",
+	"caustica.options.rt.frameGenerationTarget": "Dynamisches MFG-Ziel",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "Framerate, die das dynamische MFG anstrebt. Automatisch folgt der Bildschirm-Wiederholrate. Ein eigenes Ziel gilt nur bei ausgeschaltetem V-Sync; mit V-Sync wird immer die Bildschirm-Wiederholrate angestrebt. Wird nur verwendet, wenn die Frame-Generation-Rate auf Dynamisches MFG steht.",
+	"caustica.options.rt.frameGenerationTarget.auto": "Automatisch (Bildschirm-Wiederholrate)",
 	"caustica.options.rt.debugView": "Debug-Ansicht",
 	"caustica.options.rt.debugView.tooltip": "Visualisiert einen Zwischenpuffer des Raytracings statt des finalen Bildes.",
 	"caustica.options.rt.debugView.0": "Aus",

@@ -45,6 +45,10 @@ public abstract class VulkanBackendMixin {
 			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageWriteWithoutFormat");
 	private static final List<VulkanFeature> SDK_SHADER_FEATURES = List.of(
 			STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+			// NRD's pool/output images use small and 10-bit formats (R8/RG8/R16/R10G10B10A2) as storage
+			// images and its HLSL-authored SPIR-V uses untyped storage images.
+			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageExtendedFormats"),
+			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageReadWithoutFormat"),
 			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderInt16"),
 			new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "shaderFloat16"));
 

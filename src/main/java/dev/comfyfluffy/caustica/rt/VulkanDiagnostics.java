@@ -73,7 +73,10 @@ public final class VulkanDiagnostics {
     private static volatile boolean deviceFaultRequested;
     private static volatile boolean deviceFaultVendorBinaryRequested;
     private static volatile boolean deviceFaultEnabled;
+    // Heavy diagnostics (diagnostics.heavy-crash-diagnostics): enables the NV diagnostics config flags.
     private static volatile boolean nvDiagnosticsRequested;
+    // NV diagnostics config extension/feature requested (heavy diagnostics or Aftermath base dumps).
+    private static volatile boolean nvDiagnosticsExtensionRequested;
     private static volatile VkQueue lastCausticaQueue;
     private static volatile String lastCausticaQueueLabel;
     private static int memoryHeapCount;
@@ -172,18 +175,25 @@ public final class VulkanDiagnostics {
             CausticaMod.LOGGER.warn("Vulkan device-fault diagnostics unavailable on [{}]",
                     physicalDevice.deviceName());
         }
-        nvDiagnosticsRequested = CausticaConfig.Rt.Diagnostics.HEAVY_CRASH_DIAGNOSTICS.value()
-                && physicalDevice.hasDeviceExtension(
-                        NVDeviceDiagnosticsConfig.VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)
+        // Nsight Aftermath crash dumps must be enabled before the Vulkan device is created.
+        AftermathRuntime.enableBeforeDeviceCreation(physicalDevice);
+        boolean nvDiagnosticsSupported = physicalDevice.hasDeviceExtension(
+                NVDeviceDiagnosticsConfig.VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)
                 && supportsNvDiagnostics(physicalDevice);
-        if (nvDiagnosticsRequested) {
+        nvDiagnosticsRequested = CausticaConfig.Rt.Diagnostics.HEAVY_CRASH_DIAGNOSTICS.value()
+                && nvDiagnosticsSupported;
+        nvDiagnosticsExtensionRequested = nvDiagnosticsRequested
+                || (AftermathRuntime.isEnabled() && nvDiagnosticsSupported);
+        if (nvDiagnosticsExtensionRequested) {
             extensions.add(NVDeviceDiagnosticsConfig.VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
-            CausticaMod.LOGGER.info("NVIDIA device diagnostics config requested");
+            CausticaMod.LOGGER.info("NVIDIA device diagnostics config requested ({}; Aftermath={})",
+                    nvDiagnosticsRequested ? "heavy flags: shader debug, resource tracking, automatic checkpoints, shader errors"
+                            : "no extra flags", AftermathRuntime.isEnabled());
         }
     }
 
     public static void addDeviceFaultFeature(Set<VulkanFeature> features) {
-        if (!deviceFaultRequested && !nvDiagnosticsRequested) {
+        if (!deviceFaultRequested && !nvDiagnosticsExtensionRequested) {
             return;
         }
         if (deviceFaultRequested) {
@@ -193,7 +203,7 @@ public final class VulkanDiagnostics {
                 features.add(new VulkanFeature(faultStruct, "deviceFaultVendorBinary"));
             }
         }
-        if (nvDiagnosticsRequested) {
+        if (nvDiagnosticsExtensionRequested) {
             VulkanPNextStruct diagnosticsStruct =
                     new VulkanPNextStruct(VkPhysicalDeviceDiagnosticsConfigFeaturesNV.class);
             features.add(new VulkanFeature(diagnosticsStruct, "diagnosticsConfig"));
@@ -202,13 +212,17 @@ public final class VulkanDiagnostics {
 
     /** Prepend NVIDIA's device-create diagnostics flags while vanilla's creation stack is alive. */
     public static void attachNvDiagnosticsConfig(VkDeviceCreateInfo deviceCreateInfo, MemoryStack stack) {
-        if (!nvDiagnosticsRequested) {
+        if (!nvDiagnosticsExtensionRequested) {
             return;
         }
-        int flags = NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV
+        // The flags struct is still chained for Aftermath base dumps (flags = 0) so the device is created
+        // with the diagnostics config extension active without paying for the heavy tracking features.
+        int flags = nvDiagnosticsRequested
+                ? NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV
                 | NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV
                 | NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV
-                | NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
+                | NVDeviceDiagnosticsConfig.VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV
+                : 0;
         VkDeviceDiagnosticsConfigCreateInfoNV config = VkDeviceDiagnosticsConfigCreateInfoNV.calloc(stack)
                 .sType$Default().flags(flags).pNext(deviceCreateInfo.pNext());
         deviceCreateInfo.pNext(config.address());
@@ -229,6 +243,22 @@ public final class VulkanDiagnostics {
         }
         if (nvDiagnosticsRequested) {
             CausticaMod.LOGGER.info("NVIDIA diagnostics config enabled (shader debug, resource tracking, automatic checkpoints, shader errors)");
+        } else if (nvDiagnosticsExtensionRequested) {
+            CausticaMod.LOGGER.info("NVIDIA diagnostics config enabled without heavy flags (Aftermath base crash dumps)");
+        }
+    }
+
+    /** One-line in-flight lane summary, safe to call from Aftermath callback threads. */
+    public static String inFlightSummary() {
+        return IN_FLIGHT.toString();
+    }
+
+    /** Most recent GPU recording/command breadcrumbs (oldest to newest, at most {@code max}). */
+    public static List<String> recentBreadcrumbs(int max) {
+        synchronized (BREADCRUMBS) {
+            int count = Math.min(max, BREADCRUMBS.size());
+            List<String> all = new ArrayList<>(BREADCRUMBS);
+            return List.copyOf(all.subList(all.size() - count, all.size()));
         }
     }
 
@@ -293,6 +323,8 @@ public final class VulkanDiagnostics {
             return;
         }
         CausticaMod.LOGGER.error("Vulkan device lost while {}", operation);
+        // Give the asynchronous Aftermath dump thread a bounded window to write the .nv-gpudmp/.json.
+        AftermathRuntime.onDeviceLost(operation);
         logRuntimeSnapshot();
         if (!deviceFaultEnabled || device == null || device.getCapabilities().vkGetDeviceFaultInfoEXT == 0L) {
             CausticaMod.LOGGER.error("VK_EXT_device_fault is unavailable; no driver fault details can be queried");

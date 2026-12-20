@@ -58,19 +58,48 @@ changes while the renderer is being built.
   DLAA. **DLSS-RR Preset** selects Default, Preset D, Preset E, or Preset F;
   Default lets the DLSS runtime choose its own preset. While RR is active,
   changing either setting rebuilds the Ray Reconstruction feature, so a brief
-  hitch is expected.
+  hitch is expected. **DLSS-SR Preset** selects Auto, Preset J, Preset K, Preset
+  L, or Preset M for the Super Resolution fallback; Auto lets the DLSS runtime
+  choose its per-mode preset (Presets K/L/M in DLSS 310.x), while J, K, L, and
+  M apply the chosen preset to every quality mode.
 - **DLSS Frame Generation** is experimental. When it is enabled, **Frame
   Generation Multiplier** offers Dynamic MFG and the fixed 2x–6x choices supported
-  by the driver. Dynamic MFG automatically targets the display refresh rate. The
-  multiplier control is disabled while Frame Generation is off; changing the
-  multiplier reconfigures the swapchain for the new image budget, so a brief hitch
-  is expected.
-- **DLSS-SR fallback:** if Ray Reconstruction is disabled
-  (`dlss-rr.enabled = false`) or fails, Caustica uses DLSS Super Resolution to
-  upscale the path-traced image. It uses the selected DLSS Quality mode, but not
-  the DLSS-RR Preset. If DLSS-SR is also unavailable, tracing runs at display
-  resolution and the result is linearly upscaled. The SR path has no ray
-  reconstruction denoiser, so it is noisier than the RR path.
+  by the driver. Dynamic MFG aims at a target frame rate: **Dynamic MFG Target**
+  auto-follows the display refresh rate or uses the chosen FPS while V-Sync is off
+  (with V-Sync on the refresh rate is always used, matching Streamline's native
+  Dynamic MFG). Dynamic mode reserves the maximum multiplier up front, so its
+  adaptive multiplier changes only adjust the generated frame count per rendered
+  frame and never rebuild the swapchain or the DLSS-G feature. The multiplier and
+  target controls are disabled while Frame Generation is off (and the target is
+  greyed out for fixed multipliers); changing the multiplier through the menu
+  reconfigures the swapchain for the new image budget, so a brief hitch is expected.
+  The target can also be set with `dynamic-target-fps` under `[frame-generation]`
+  (0 = display refresh rate).
+- **Denoiser** selects how the path-traced image is denoised: **DLSS Ray
+  Reconstruction** (denoise and upscale in one NGX pass), **NVIDIA NRD** (REBLUR
+  diffuse + specular and SIGMA primary-sun/moon shadow denoising on the DLSS
+  Super Resolution path, with Ray Reconstruction off) or **Off** (no denoising;
+  the raw trace is upscaled). It can also be set
+  with `mode` under `[denoiser]` in `config/caustica.toml`
+  (0 = Ray Reconstruction, 1 = NRD, 2 = Off).
+- **DLSS-SR fallback:** when the denoiser is **NVIDIA NRD** or **Off**, or when
+  Ray Reconstruction fails, Caustica uses DLSS Super Resolution to upscale the
+  path-traced image. It uses the selected DLSS Quality mode and the DLSS-SR
+  Preset, not the DLSS-RR Preset. Changing the SR preset rebuilds the Super
+  Resolution feature. If DLSS-SR is also unavailable, tracing runs at display
+  resolution and the result is linearly upscaled. With **NVIDIA NRD**, the raw
+  diffuse/specular trace split is denoised by REBLUR at render resolution before
+  the SR upscale, and the primary sun/moon shadow is split out (unshadowed NEE
+  term + penumbra ray) and denoised by SIGMA, then multiplied back in the
+  composite; both require the bundled NRD runtime and fall back to the raw trace
+  if it cannot be loaded. The diffuse channel is demodulated by the primary
+  diffuse albedo before denoising and re-modulated afterwards, so REBLUR sees
+  irradiance instead of color and coplanar material boundaries keep their edges.
+  REBLUR tuning is available under `[nrd]` in `config/caustica.toml`
+  (`diffuse-prepass-blur-radius`, `specular-prepass-blur-radius`,
+  `max-blur-radius`, `max-accumulated-frames`); the defaults are tighter than
+  NRD's generic path-tracing preset because primary direct lighting here is
+  deterministic. Manual edits require a restart.
 - **Lite Candidate Blending** is an advanced DLSS-G option, off by default. Set
   `lite-candidate-blending = true` under `[frame-generation]` in
   `config/caustica.toml` to trade generated-frame quality for lower cost.
@@ -86,6 +115,15 @@ changes while the renderer is being built.
   `-XX:+UseCompactObjectHeaders -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:+UseZGC`
 - HDR output requires an HDR swapchain and a correctly configured HDR display.
 - On Linux, run the game in a native Wayland session and select SDL's Wayland video driver when needed. X11/XWayland surfaces generally do not expose the required HDR10/PQ format.
+- **GPU crash dumps:** on a Vulkan device loss, Caustica writes Nsight Aftermath
+  dumps (`caustica-*.nv-gpudmp` plus a decoded `caustica-*.json` summary) to the
+  game directory; open the `.nv-gpudmp` in Nsight Graphics. This is controlled by
+  `diagnostics.gpu-crash-dumps` (default `true`). For deeper dumps (resource
+  tracking, automatic checkpoints, shader debug info, shader error reporting),
+  enable `diagnostics.heavy-crash-diagnostics`; it is much slower and meant only
+  for chasing a live crash. Setting `diagnostics.test-gpu-crash = true` makes
+  Caustica deliberately hang the GPU once shortly after a world loads to verify
+  the crash dump pipeline (the session will not survive; turn it back off after).
 - If Minecraft falls back to OpenGL after a crash, re-enable the Vulkan backend
   before using Caustica again.
 - When ray tracing is enabled, Caustica uses the Vulkan presentation surface;

@@ -18,7 +18,8 @@ import java.lang.foreign.ValueLayout;
 /**
  * DLSS Super Resolution fallback used when Ray Reconstruction is disabled or unavailable. It upscales
  * the same scene-linear path-traced color + hardware reversed-Z depth + motion vectors that the RR
- * path uses, without denoising. Shares NGX initialization through {@link NgxRuntime}.
+ * path uses, without denoising. Shares NGX initialization through {@link NgxRuntime}. The SR render
+ * preset comes from {@link CausticaConfig.Rt.DlssSr#PRESET} and recreates the feature when it changes.
  */
 public final class RtDlssSr {
     public static final RtDlssSr INSTANCE = new RtDlssSr();
@@ -42,6 +43,7 @@ public final class RtDlssSr {
     private int featureDisplayWidth = -1;
     private int featureDisplayHeight = -1;
     private int featureQuality = Integer.MIN_VALUE;
+    private int featurePreset = Integer.MIN_VALUE;
     private boolean resetHistory;
     private long lastFrameNanos;
 
@@ -58,6 +60,12 @@ public final class RtDlssSr {
 
     public int quality() {
         return CausticaConfig.Rt.DlssRr.QUALITY.value();
+    }
+
+    // 0 = let the SR DLL pick its per-mode default preset; J/K/L/M apply the chosen preset to every quality
+    // mode (ngxshim_create_dlss writes the same value into all six per-mode preset parameters).
+    private static int renderPreset() {
+        return CausticaConfig.Rt.DlssSr.PRESET.value();
     }
 
     /**
@@ -110,12 +118,13 @@ public final class RtDlssSr {
         try {
             ensureInitialized(device);
             int quality = quality();
+            int preset = renderPreset();
             if (featureRenderWidth != renderWidth || featureRenderHeight != renderHeight
                     || featureDisplayWidth != displayWidth || featureDisplayHeight != displayHeight
-                    || featureQuality != quality || isNull(feature)) {
+                    || featureQuality != quality || featurePreset != preset || isNull(feature)) {
                 releaseFeature(device);
                 feature = lib.createDlss(cmd, renderWidth, renderHeight, displayWidth, displayHeight,
-                        quality, FEATURE_FLAGS, 0);
+                        quality, FEATURE_FLAGS, preset);
                 if (isNull(feature)) {
                     throw new IllegalStateException("ngxshim_create_dlss failed: last=0x"
                             + Integer.toHexString(lib.lastResult()));
@@ -125,9 +134,10 @@ public final class RtDlssSr {
                 featureDisplayWidth = displayWidth;
                 featureDisplayHeight = displayHeight;
                 featureQuality = quality;
+                featurePreset = preset;
                 resetHistory = true;
-                CausticaMod.LOGGER.info("DLSS-SR feature created: {}x{} -> {}x{} (quality {})",
-                        renderWidth, renderHeight, displayWidth, displayHeight, quality);
+                CausticaMod.LOGGER.info("DLSS-SR feature created: {}x{} -> {}x{} (quality {}, preset {})",
+                        renderWidth, renderHeight, displayWidth, displayHeight, quality, preset);
             }
             return true;
         } catch (Throwable t) {
@@ -217,6 +227,7 @@ public final class RtDlssSr {
         featureDisplayWidth = -1;
         featureDisplayHeight = -1;
         featureQuality = Integer.MIN_VALUE;
+        featurePreset = Integer.MIN_VALUE;
     }
 
     private static boolean isNull(MemorySegment segment) {

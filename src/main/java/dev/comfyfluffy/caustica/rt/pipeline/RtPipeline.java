@@ -32,6 +32,7 @@ import dev.comfyfluffy.caustica.rt.RtContext;
 import dev.comfyfluffy.caustica.rt.RtDebugLabels;
 import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor;
+import dev.comfyfluffy.caustica.rt.VulkanDiagnostics;
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 
@@ -155,6 +156,13 @@ public final class RtPipeline {
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .descriptorCount(1).stageFlags(atlasStages);
             for (int binding = WORLD_G_NORMAL; binding <= WORLD_G_SPEC_MOTION; binding++) {
+                binds.get(binding).binding(binding).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            }
+            // NRD fallback outputs: diffuse/specular raw signals, linear view-space depth, and the
+            // SIGMA shadow split (unshadowed primary celestial term + penumbra radius).
+            for (int binding : new int[]{WORLD_NRD_DIFF_SIGNAL, WORLD_NRD_SPEC_SIGNAL, WORLD_VIEWZ,
+                    WORLD_NRD_SHADOW_TERM, WORLD_NRD_PENUMBRA}) {
                 binds.get(binding).binding(binding).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                         .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
             }
@@ -321,6 +329,8 @@ public final class RtPipeline {
                 rtpci.get(0).flags(VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT);
             }
             LongBuffer pPipeline = stack.mallocLong(1);
+            VulkanDiagnostics.breadcrumb("create RT pipeline '" + label + "' (" + raygenCount + " raygen, "
+                    + groupCount + " shader groups)");
             check(vkCreateRayTracingPipelinesKHR(vk, VK10.VK_NULL_HANDLE, VK10.VK_NULL_HANDLE, rtpci, null, pPipeline),
                     "vkCreateRayTracingPipelinesKHR");
             long pipeline = pPipeline.get(0);
@@ -411,12 +421,29 @@ public final class RtPipeline {
         if (slot < 0 || slot >= WORLD_GUIDE_COUNT) {
             throw new IllegalArgumentException("Guide slot out of range: " + slot);
         }
+        writeStorageImage(WORLD_G_NORMAL + slot, imageView);
+    }
+
+    /** Bind the NRD fallback inputs (diffuse/specular raw signals + linear view-space depth) into every ring slot. */
+    public void setNrdSignalImages(long diffView, long specView, long viewZView) {
+        writeStorageImage(WORLD_NRD_DIFF_SIGNAL, diffView);
+        writeStorageImage(WORLD_NRD_SPEC_SIGNAL, specView);
+        writeStorageImage(WORLD_VIEWZ, viewZView);
+    }
+
+    /** Bind the SIGMA shadow fallback buffers (unshadowed primary term + penumbra radius) into every ring slot. */
+    public void setNrdShadowImages(long shadowTermView, long penumbraView) {
+        writeStorageImage(WORLD_NRD_SHADOW_TERM, shadowTermView);
+        writeStorageImage(WORLD_NRD_PENUMBRA, penumbraView);
+    }
+
+    private void writeStorageImage(int binding, long imageView) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorImageInfo.Buffer imgInfo = VkDescriptorImageInfo.calloc(1, stack);
             imgInfo.get(0).imageView(imageView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
             VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.calloc(RING, stack);
             for (int i = 0; i < RING; i++) {
-                write.get(i).sType$Default().dstSet(descriptorSets[i]).dstBinding(WORLD_G_NORMAL + slot)
+                write.get(i).sType$Default().dstSet(descriptorSets[i]).dstBinding(binding)
                         .descriptorCount(1).descriptorType(VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo(imgInfo);
             }
             VK10.vkUpdateDescriptorSets(ctx.vk(), write, null);

@@ -1,76 +1,71 @@
 {
 	"caustica.options.rt.header": "Ray Tracing",
-
 	"caustica.options.rt.exposureMode": "Exposure",
 	"caustica.options.rt.exposureMode.tooltip": "How the ray-traced image is mapped to display brightness. Auto adapts to scene luminance; Manual uses the exposure value directly.",
 	"caustica.options.rt.exposureMode.auto": "Auto",
 	"caustica.options.rt.exposureMode.manual": "Manual",
-
 	"caustica.options.rt.manualEv": "Exposure EV",
 	"caustica.options.rt.manualEv.tooltip": "Exposure compensation in stops. In Manual, this is the fixed exposure. In Auto, this biases the auto exposure brighter or darker.",
-
 	"caustica.options.rt.gamma": "Gamma",
 	"caustica.options.rt.gamma.tooltip": "Post-transform luminance gamma. Values below 1.00 brighten shadows and midtones while preserving black, white, and color ratios.",
-
 	"caustica.options.rt.spp": "Samples Per Pixel",
 	"caustica.options.rt.spp.tooltip": "Path-tracing samples taken per pixel each frame. Higher is cleaner but more demanding.",
-
 	"caustica.options.rt.maxBounces": "Path Bounces",
 	"caustica.options.rt.maxBounces.tooltip": "Maximum number of secondary path-tracing bounces after the primary hit. Higher captures more indirect light but costs more.",
-
 	"caustica.options.rt.entities": "Ray-Traced Entities",
 	"caustica.options.rt.entities.tooltip": "Include entities and block entities in the ray-traced scene.",
-
 	"caustica.options.rt.particles": "Ray-Traced Particles",
 	"caustica.options.rt.particles.tooltip": "Draw particles as camera-ray billboards inside the traced scene.",
-
 	"caustica.options.rt.glow": "Entity Glow Outline",
 	"caustica.options.rt.glow.tooltip": "Draw the vanilla Glowing-effect outline (through walls) around glowing entities.",
-
 	"caustica.options.rt.waterWaves": "Animated Water",
 	"caustica.options.rt.waterWaves.tooltip": "Animate water-surface normals for moving wave highlights.",
-
 	"caustica.options.rt.hdr": "HDR Output",
 	"caustica.options.rt.hdr.tooltip": "Recreate the swapchain for HDR (ST.2084/PQ) or native SDR output. Applied at the next frame boundary.",
-
 	"caustica.options.rt.hdrUiBrightness": "HDR UI Brightness",
 	"caustica.options.rt.hdrUiBrightness.tooltip": "Absolute brightness (in nits) assigned to SDR-authored UI on an HDR display.",
-
 	"caustica.options.rt.hdrPeak": "HDR Peak Brightness",
 	"caustica.options.rt.hdrPeak.tooltip": "Absolute brightness (in nits) highlights roll off toward. Set to your display's peak HDR brightness.",
-
 	"caustica.options.rt.dlssQuality": "DLSS Quality",
-	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction quality mode. Lower-quality modes render fewer pixels and upscale more aggressively for higher framerates; higher-quality modes render more pixels for a sharper image. Only affects the image when DLSS Ray Reconstruction is enabled.",
+	"caustica.options.rt.dlssQuality.tooltip": "DLSS quality mode shared by Ray Reconstruction and the Super Resolution fallback. Lower-quality modes render fewer pixels and upscale more aggressively for higher framerates; higher-quality modes render more pixels for a sharper image.",
 	"caustica.options.rt.dlssQuality.3": "Ultra Performance",
 	"caustica.options.rt.dlssQuality.0": "Performance",
 	"caustica.options.rt.dlssQuality.1": "Balanced",
 	"caustica.options.rt.dlssQuality.2": "Quality",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
 	"caustica.options.rt.dlssPreset": "DLSS-RR Preset",
-	"caustica.options.rt.dlssPreset.tooltip": "Ray Reconstruction model/preset hint. Default follows the driver; D, E and F select the transformer presets documented by the SDK.",
+	"caustica.options.rt.dlssPreset.tooltip": "Ray Reconstruction model preset. Default lets the driver choose; D selects the transformer model, E the latest transformer model (required for depth-of-field guides), and F the default RR2 model.",
 	"caustica.options.rt.dlssPreset.0": "Default",
 	"caustica.options.rt.dlssPreset.4": "Preset D",
 	"caustica.options.rt.dlssPreset.5": "Preset E",
 	"caustica.options.rt.dlssPreset.6": "Preset F",
-
+	"caustica.options.rt.dlssSrPreset": "DLSS-SR Preset",
+	"caustica.options.rt.dlssSrPreset.tooltip": "Super Resolution preset for the fallback used when Ray Reconstruction is disabled or unavailable. Auto lets the DLSS runtime choose its per-mode default (DLSS 310.x uses Preset M for Performance, L for Ultra Performance, and K otherwise); J, K, L and M apply the chosen preset to every mode. Has no effect while Ray Reconstruction is active.",
+	"caustica.options.rt.dlssSrPreset.0": "Auto",
+	"caustica.options.rt.dlssSrPreset.10": "Preset J",
+	"caustica.options.rt.dlssSrPreset.11": "Preset K",
+	"caustica.options.rt.dlssSrPreset.12": "Preset L",
+	"caustica.options.rt.dlssSrPreset.13": "Preset M",
+	"caustica.options.rt.denoiser": "Denoiser",
+	"caustica.options.rt.denoiser.tooltip": "How the ray-traced image is denoised. DLSS Ray Reconstruction denoises and upscales in one pass. NVIDIA NRD runs REBLUR (diffuse + specular) and SIGMA (sun/moon shadows) on the DLSS Super Resolution path (Ray Reconstruction off) and requires the bundled NRD runtime. Off skips denoising and upscales the raw trace.",
+	"caustica.options.rt.denoiser.0": "DLSS Ray Reconstruction",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "Off",
 	"caustica.options.rt.frameGeneration": "DLSS Frame Generation",
 	"caustica.options.rt.frameGeneration.tooltip": "Generate interpolated frames to raise the displayed frame rate. Requires supported hardware and driver support.",
-
 	"caustica.options.rt.frameGenerationMulti": "Frame Generation Multiplier",
 	"caustica.options.rt.frameGenerationMulti.dynamic": "Dynamic MFG",
 	"caustica.options.rt.frameGenerationMulti.tooltip": "Dynamic MFG targets the display refresh rate automatically. Fixed values show displayed frames per rendered frame. Your GPU supports up to %s extra generated frame(s) per rendered frame.",
-
 	"caustica.options.rt.reflex": "NVIDIA Reflex",
 	"caustica.options.rt.reflex.tooltip": "Pace rendering and reduce input-to-display latency. Requires supported NVIDIA hardware.",
-
 	"caustica.options.rt.reflexBoost": "Reflex Low Latency Boost",
 	"caustica.options.rt.reflexBoost.tooltip": "Reduce GPU clock speed while Reflex is enabled to further lower latency.",
-
 	"caustica.options.rt.reflexFrameLimit": "Reflex Frame Limit",
 	"caustica.options.rt.reflexFrameLimit.tooltip": "Frame-pacing interval used by Reflex. Off disables the limit; higher values cap the frame rate.",
 	"caustica.options.rt.reflexFrameLimit.off": "Off",
-
+	"caustica.options.rt.frameGenerationTarget": "Dynamic MFG Target",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "Frame rate Dynamic MFG aims for. Auto follows the display refresh rate. A custom target only applies while V-Sync is off; with V-Sync on, Dynamic MFG always targets the display refresh rate. Used only when Frame Generation Multiplier is set to Dynamic MFG.",
+	"caustica.options.rt.frameGenerationTarget.auto": "Auto (display refresh rate)",
 	"caustica.options.rt.debugView": "Debug View",
 	"caustica.options.rt.debugView.tooltip": "Inspect ray-tracing buffers and exposure diagnostics after the normal frame has rendered.",
 	"caustica.options.rt.debugView.0": "Off",

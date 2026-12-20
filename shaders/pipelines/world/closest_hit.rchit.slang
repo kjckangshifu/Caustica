@@ -208,6 +208,11 @@ float3 applyBreaking(float3 albedo709, uint rayCone, float3 rayOrigin, float3 ra
 
 [shader("closesthit")]
 void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) {
+    if ((payload.flags & PAYLOAD_PENUMBRA_RAY) != 0u) {
+        // SIGMA penumbra ray (shadowHitDistance): nearest opaque occluder distance, nothing else.
+        payload.hitT = RayTCurrent();
+        return;
+    }
     float2 attribs = attr.barycentrics;
     uint rayCone = payload.rayCone;
 

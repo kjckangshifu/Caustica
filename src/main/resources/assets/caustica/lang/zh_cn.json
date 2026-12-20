@@ -1,73 +1,69 @@
 {
 	"caustica.options.rt.header": "光线追踪",
-
 	"caustica.options.rt.exposureMode": "曝光",
 	"caustica.options.rt.exposureMode.tooltip": "决定如何将光线追踪图像映射到显示亮度。自动会适应场景亮度；手动会直接使用曝光值。",
 	"caustica.options.rt.exposureMode.auto": "自动",
 	"caustica.options.rt.exposureMode.manual": "手动",
-
 	"caustica.options.rt.manualEv": "曝光 EV",
 	"caustica.options.rt.manualEv.tooltip": "以档位为单位的曝光补偿。手动模式下这是固定曝光；自动模式下会让自动曝光更亮或更暗。",
-
 	"caustica.options.rt.spp": "每像素采样数",
 	"caustica.options.rt.spp.tooltip": "每帧对每个像素进行的路径追踪采样数。数值越高画面越干净，但负载也越高。",
-
 	"caustica.options.rt.maxBounces": "路径反弹",
 	"caustica.options.rt.maxBounces.tooltip": "主命中之后的二级路径追踪反弹最大次数。数值越高能捕捉更多间接光，但成本也越高。",
-
 	"caustica.options.rt.entities": "光追实体",
 	"caustica.options.rt.entities.tooltip": "将实体和方块实体加入光追场景。",
-
 	"caustica.options.rt.particles": "光追粒子",
 	"caustica.options.rt.particles.tooltip": "在追踪场景中，将粒子绘制为面向相机射线的公告板。",
-
 	"caustica.options.rt.glow": "实体发光轮廓",
 	"caustica.options.rt.glow.tooltip": "为发光实体绘制原版发光效果轮廓（可穿墙显示）。",
-
 	"caustica.options.rt.waterWaves": "动态水面",
 	"caustica.options.rt.waterWaves.tooltip": "对水面法线进行动画处理，以显示移动波浪高光。",
-
 	"caustica.options.rt.hdr": "HDR 输出",
 	"caustica.options.rt.hdr.tooltip": "当显示器支持时，以 HDR (ST.2084/PQ) 而不是 SDR 显示。重启游戏后生效。",
-
 	"caustica.options.rt.hdrPaperWhite": "HDR 纸白亮度",
 	"caustica.options.rt.hdrPaperWhite.tooltip": "SDR 等效场景亮度在 HDR 显示器上映射到的绝对亮度（nits）。",
-
 	"caustica.options.rt.hdrPeak": "HDR 峰值亮度",
 	"caustica.options.rt.hdrPeak.tooltip": "高光回落目标的绝对亮度（nits）。请设为显示器的 HDR 峰值亮度。",
-
 	"caustica.options.rt.dlssQuality": "DLSS 质量",
-	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction 质量模式。较低质量模式会渲染更少像素并进行更激进的升频，以获得更高帧率；较高质量模式会渲染更多像素，以获得更清晰的图像。仅在启用 DLSS Ray Reconstruction 时影响画面。",
+	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction 与超分辨率回退共用的质量模式。较低质量模式会渲染更少像素并进行更激进的升频，以获得更高帧率；较高质量模式会渲染更多像素，以获得更清晰的图像。",
 	"caustica.options.rt.dlssQuality.3": "超高性能",
 	"caustica.options.rt.dlssQuality.0": "性能",
 	"caustica.options.rt.dlssQuality.1": "平衡",
 	"caustica.options.rt.dlssQuality.2": "质量",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
 	"caustica.options.rt.dlssPreset": "DLSS-RR 预设",
-	"caustica.options.rt.dlssPreset.tooltip": "光线重建模型/预设提示。默认跟随驱动程序；D、E、F 对应 SDK 文档中的变换器预设。",
+	"caustica.options.rt.dlssPreset.tooltip": "光线重建模型预设。默认由驱动程序选择；D 选择变换器模型，E 选择最新变换器模型（使用景深引导时必须选用），F 选择默认的 RR2 模型。",
 	"caustica.options.rt.dlssPreset.0": "默认",
 	"caustica.options.rt.dlssPreset.4": "预设 D",
 	"caustica.options.rt.dlssPreset.5": "预设 E",
 	"caustica.options.rt.dlssPreset.6": "预设 F",
-
+	"caustica.options.rt.dlssSrPreset": "DLSS-SR 预设",
+	"caustica.options.rt.dlssSrPreset.tooltip": "当光线重建关闭或不可用时，超分辨率回退路径使用的预设。自动会由 DLSS 运行时按质量档位选择默认预设（DLSS 310.x 中性能模式为预设 M，超高性能为预设 L，其余为预设 K）；J、K、L、M 会将所选预设应用到所有质量档位。光线重建启用时此项无效。",
+	"caustica.options.rt.dlssSrPreset.0": "自动",
+	"caustica.options.rt.dlssSrPreset.10": "预设 J",
+	"caustica.options.rt.dlssSrPreset.11": "预设 K",
+	"caustica.options.rt.dlssSrPreset.12": "预设 L",
+	"caustica.options.rt.dlssSrPreset.13": "预设 M",
+	"caustica.options.rt.denoiser": "降噪器",
+	"caustica.options.rt.denoiser.tooltip": "光线追踪画面的降噪方式。DLSS 光线重建在单次通道中同时完成降噪与超分；NVIDIA NRD 在 DLSS 超分辨率路径上运行 REBLUR（漫反射 + 镜面）与 SIGMA（日月阴影）降噪（关闭光线重建），需要随模组打包的 NRD 运行时；关闭则跳过降噪，直接对原始追踪结果超分。",
+	"caustica.options.rt.denoiser.0": "DLSS 光线重建",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "关闭",
 	"caustica.options.rt.frameGeneration": "DLSS 帧生成",
 	"caustica.options.rt.frameGeneration.tooltip": "生成插值帧以提高显示帧率。需要受支持的硬件和驱动程序支持。",
-
 	"caustica.options.rt.frameGenerationMulti": "帧生成倍率",
 	"caustica.options.rt.frameGenerationMulti.dynamic": "动态多帧生成",
 	"caustica.options.rt.frameGenerationMulti.tooltip": "动态多帧生成会自动以显示刷新率为目标调整生成帧数。固定值表示每个渲染帧显示的帧数。你的 GPU 最多支持每个渲染帧额外生成 %s 帧。",
-
 	"caustica.options.rt.reflex": "NVIDIA Reflex",
 	"caustica.options.rt.reflex.tooltip": "调节渲染节奏并降低输入到显示的延迟。需要受支持的 NVIDIA 硬件。",
-
 	"caustica.options.rt.reflexBoost": "Reflex 低延迟增强",
 	"caustica.options.rt.reflexBoost.tooltip": "在启用 Reflex 时降低 GPU 频率，以进一步降低延迟。",
-
 	"caustica.options.rt.reflexFrameLimit": "Reflex 帧率限制",
 	"caustica.options.rt.reflexFrameLimit.tooltip": "Reflex 使用的帧节奏间隔。关闭则禁用限制；数值越高，允许的帧率上限越低。",
 	"caustica.options.rt.reflexFrameLimit.off": "关闭",
-
+	"caustica.options.rt.frameGenerationTarget": "动态多帧生成目标",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "动态多帧生成瞄准的帧率。自动会跟随显示刷新率。自定义目标仅在关闭垂直同步时生效；开启垂直同步时始终以显示刷新率为目标。仅在帧生成倍率选择“动态多帧生成”时生效。",
+	"caustica.options.rt.frameGenerationTarget.auto": "自动（显示刷新率）",
 	"caustica.options.rt.debugView": "调试视图",
 	"caustica.options.rt.debugView.tooltip": "显示光线追踪的中间缓冲区，而不是最终图像。",
 	"caustica.options.rt.debugView.0": "关闭",

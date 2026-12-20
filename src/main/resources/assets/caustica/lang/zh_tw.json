@@ -1,49 +1,57 @@
 {
 	"caustica.options.rt.header": "光線追蹤",
-
 	"caustica.options.rt.exposureMode": "曝光",
 	"caustica.options.rt.exposureMode.tooltip": "決定如何將光線追蹤影像映射到顯示亮度。自動會適應場景亮度；手動會直接使用曝光值。",
 	"caustica.options.rt.exposureMode.auto": "自動",
 	"caustica.options.rt.exposureMode.manual": "手動",
-
 	"caustica.options.rt.manualEv": "曝光 EV",
 	"caustica.options.rt.manualEv.tooltip": "以檔位為單位的曝光補償。手動模式下這是固定曝光；自動模式下會讓自動曝光更亮或更暗。",
-
 	"caustica.options.rt.spp": "每像素取樣數",
 	"caustica.options.rt.spp.tooltip": "每幀對每個像素進行的路徑追蹤取樣數。數值越高畫面越乾淨，但負載也越高。",
-
 	"caustica.options.rt.maxBounces": "路徑反彈",
 	"caustica.options.rt.maxBounces.tooltip": "主要命中之後的次級路徑追蹤反彈最大次數。數值越高能捕捉更多間接光，但成本也越高。",
-
 	"caustica.options.rt.entities": "光追實體",
 	"caustica.options.rt.entities.tooltip": "將實體和方塊實體加入光追場景。",
-
 	"caustica.options.rt.particles": "光追粒子",
 	"caustica.options.rt.particles.tooltip": "在追蹤場景中，將粒子繪製為面向相機射線的看板。",
-
 	"caustica.options.rt.glow": "實體發光輪廓",
 	"caustica.options.rt.glow.tooltip": "為發光實體繪製原版發光效果輪廓（可穿牆顯示）。",
-
 	"caustica.options.rt.waterWaves": "動態水面",
 	"caustica.options.rt.waterWaves.tooltip": "對水面法線進行動畫處理，以顯示移動波浪高光。",
-
 	"caustica.options.rt.hdr": "HDR 輸出",
 	"caustica.options.rt.hdr.tooltip": "當顯示器支援時，以 HDR (ST.2084/PQ) 而不是 SDR 顯示。重新啟動遊戲後生效。",
-
 	"caustica.options.rt.hdrPaperWhite": "HDR 紙白亮度",
 	"caustica.options.rt.hdrPaperWhite.tooltip": "SDR 等效場景亮度在 HDR 顯示器上映射到的絕對亮度（nits）。",
-
 	"caustica.options.rt.hdrPeak": "HDR 峰值亮度",
 	"caustica.options.rt.hdrPeak.tooltip": "高光回落目標的絕對亮度（nits）。請設為顯示器的 HDR 峰值亮度。",
-
 	"caustica.options.rt.dlssQuality": "DLSS 品質",
-	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction 品質模式。較低品質模式會算繪較少像素並進行更積極的升頻，以獲得更高幀率；較高品質模式會算繪更多像素，以獲得更清晰的影像。僅在啟用 DLSS Ray Reconstruction 時影響畫面。",
+	"caustica.options.rt.dlssQuality.tooltip": "DLSS Ray Reconstruction 與超解析度回退共用的品質模式。較低品質模式會算繪較少像素並進行更積極的升頻，以獲得更高幀率；較高品質模式會算繪更多像素，以獲得更清晰的影像。",
 	"caustica.options.rt.dlssQuality.3": "超高效能",
 	"caustica.options.rt.dlssQuality.0": "效能",
 	"caustica.options.rt.dlssQuality.1": "平衡",
 	"caustica.options.rt.dlssQuality.2": "品質",
 	"caustica.options.rt.dlssQuality.5": "DLAA",
-
+	"caustica.options.rt.dlssPreset": "DLSS-RR 預設",
+	"caustica.options.rt.dlssPreset.tooltip": "光線重建模型預設。預設值由驅動程式選擇；D 選擇 transformer 模型，E 選擇最新的 transformer 模型（使用景深引導時必須選用），F 選擇預設的 RR2 模型。",
+	"caustica.options.rt.dlssPreset.0": "預設",
+	"caustica.options.rt.dlssPreset.4": "預設 D",
+	"caustica.options.rt.dlssPreset.5": "預設 E",
+	"caustica.options.rt.dlssPreset.6": "預設 F",
+	"caustica.options.rt.dlssSrPreset": "DLSS-SR 預設",
+	"caustica.options.rt.dlssSrPreset.tooltip": "當光線重建停用或無法使用時，超解析度回退路徑使用的預設。自動會讓 DLSS 執行階段依品質模式選擇預設值（DLSS 310.x 中效能模式為預設 M，超高效能為預設 L，其餘為預設 K）；J、K、L、M 會將所選預設套用到所有品質模式。光線重建啟用時此選項無效。",
+	"caustica.options.rt.dlssSrPreset.0": "自動",
+	"caustica.options.rt.dlssSrPreset.10": "預設 J",
+	"caustica.options.rt.dlssSrPreset.11": "預設 K",
+	"caustica.options.rt.dlssSrPreset.12": "預設 L",
+	"caustica.options.rt.dlssSrPreset.13": "預設 M",
+	"caustica.options.rt.denoiser": "降噪器",
+	"caustica.options.rt.denoiser.tooltip": "光線追蹤畫面的降噪方式。DLSS 光線重建在單次通道中同時完成降噪與超解析度；NVIDIA NRD 在 DLSS 超解析度路徑上執行 REBLUR（漫反射 + 鏡面）與 SIGMA（日月陰影）降噪（停用光線重建），需要隨模組打包的 NRD 執行階段；關閉則略過降噪，直接對原始追蹤結果進行超解析度。",
+	"caustica.options.rt.denoiser.0": "DLSS 光線重建",
+	"caustica.options.rt.denoiser.1": "NVIDIA NRD",
+	"caustica.options.rt.denoiser.2": "關閉",
+	"caustica.options.rt.frameGenerationTarget": "動態多幀生成目標",
+	"caustica.options.rt.frameGenerationTarget.tooltip": "動態多幀生成瞄準的幀率。自動會跟隨顯示重新整理率。自訂目標僅在關閉垂直同步時生效；開啟垂直同步時始終以顯示重新整理率為目標。僅在幀生成倍率選擇「動態多幀生成」時生效。",
+	"caustica.options.rt.frameGenerationTarget.auto": "自動（顯示重新整理率）",
 	"caustica.options.rt.debugView": "偵錯檢視",
 	"caustica.options.rt.debugView.tooltip": "顯示光線追蹤的中間緩衝區，而不是最終影像。",
 	"caustica.options.rt.debugView.0": "關閉",

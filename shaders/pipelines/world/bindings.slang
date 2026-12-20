@@ -14,6 +14,15 @@ import world_common;
 [[vk::binding(6, 0)]] [format("rg16f")] public RWTexture2D<float2> gMotion;
 [[vk::binding(7, 0)]] [format("rgba16f")] public RWTexture2D<float4> gSpecAlbedo;
 [[vk::binding(8, 0)]] [format("rg16f")] public RWTexture2D<float2> gSpecMotion;
+// NRD fallback inputs: linear positive view-space depth (derived from the primary hit, not the
+// reversed-Z hardware depth) and the raw diffuse/specular radiance + first-bounce hit-distance split.
+[[vk::binding(12, 0)]] [format("rgba16f")] public RWTexture2D<float4> nrdDiffSignal;
+[[vk::binding(13, 0)]] [format("rgba16f")] public RWTexture2D<float4> nrdSpecSignal;
+[[vk::binding(14, 0)]] [format("r32f")] public RWTexture2D<float> gViewZ;
+// SIGMA shadow fallback: primary celestial NEE without visibility, and the SIGMA penumbra radius
+// (world units; 65504 = lit/unoccluded, 0 = pixel not participating in shadow denoising).
+[[vk::binding(15, 0)]] [format("rgba16f")] public RWTexture2D<float4> nrdShadowTerm;
+[[vk::binding(16, 0)]] [format("r16f")] public RWTexture2D<float> nrdPenumbra;
 
 [[vk::binding(2, 0)]] public Sampler2D blockAlbedoAtlas;
 [[vk::binding(9, 0)]] public Sampler2D celestialsAtlas;
