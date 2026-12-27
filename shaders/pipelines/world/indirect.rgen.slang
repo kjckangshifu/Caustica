@@ -24,6 +24,7 @@ import math;
 import medium;
 import segment;
 import water;
+import fog;
 import trace;
 #ifdef CAUSTICA_ENABLE_EXT_SER
 import trace_ser;
@@ -31,6 +32,20 @@ import trace_ser;
 import lighting;
 import sky;
 import bindings;
+
+// Rain puddle pattern: a compact 2D value-noise pair (no texture fetch; world-pinned via the water anchor).
+float weatherHash12(float2 p) {
+    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+float weatherNoise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(weatherHash12(i), weatherHash12(i + float2(1.0, 0.0)), u.x),
+                lerp(weatherHash12(i + float2(0.0, 1.0)), weatherHash12(i + float2(1.0, 1.0)), u.x), u.y);
+}
 
 // Atmospheric transmittance LUT (RtSkyLut), also bound to world.rmiss at the same binding: raygen reads it
 // to colour the NEE sun/moonlight, the miss shader reads it to tint the visible discs and stars.
@@ -67,6 +82,87 @@ float nrdPenumbraRadius(float occluderT, float lightHalfAngle) {
     return occluderT < 0.0
             ? NRD_HIT_MISS
             : max(occluderT * tan(max(lightHalfAngle, 1.0e-5)) * 0.5, 1.0e-4);
+}
+
+// Single-scattered glow from torches, lava and other block emitters in the primary height fog. One
+// light is chosen from the same grid/global mixture RIS uses (grid anchored at the camera, where
+// near-field glow lives), then the point along the camera segment is sampled equiangularly about
+// that light: its 1/d^2 falloff cancels the sampling density, so a single shadow ray gives a
+// low-variance glow instead of rare spikes from uniform distance sampling.
+float3 localFogInScatter(float3 ro, float3 rd, float segmentLength, inout uint seed,
+                         inout uint proposalSeed) {
+    float gain = worldPush.fogLocal.x;
+    if (gain <= 0.0 || worldPush.lightCount == 0u || pc.lightBufAddr == 0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 gridLookup = ro;
+    if (pc.lightGridCellAddr != 0) {
+        gridLookup += (float3(rndf(proposalSeed), rndf(proposalSeed), rndf(proposalSeed)) - 0.5)
+                * worldPush.lightGridOrigin.w;
+    }
+    LightGridCell cell;
+    int3 cellCoord;
+    bool hasGrid = findLightGridCell(gridLookup, cell, cellCoord);
+    float localProbability = hasGrid ? 0.75 : 0.0;
+    bool useLocal = hasGrid && rndf(seed) < localProbability;
+    uint li;
+    selectLightGridLight(cell, useLocal, proposalSeed, li);
+    Light lg = ConstPtr<Light>(pc.lightBufAddr)[li];
+    float3 le = lightRadiance(lg);
+    float3 lightNormal = lightGeometricNormal(lg);
+    float area = lightArea(lg);
+    float su = rndf(seed) * 2.0 - 1.0;
+    float sv = rndf(seed) * 2.0 - 1.0;
+    float3 sp = lg.pos + worldPush.lightRebase.xyz
+            + su * lightHalfU(lg) + sv * lightHalfV(lg);
+    float sourcePdf = proposalPdf(lg, le, cell, cellCoord, localProbability);
+    if (sourcePdf <= 0.0 || area <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    // Equiangular sample along the camera segment about the light sample point.
+    float3 toLight = sp - ro;
+    float s0 = dot(toLight, rd);
+    float h2 = max(dot(toLight, toLight) - s0 * s0, 0.0);
+    float h = max(sqrt(h2), 0.05);
+    float theta0 = atan(-s0 / h);
+    float theta1 = atan((segmentLength - s0) / h);
+    float thetaSpan = theta1 - theta0;
+    if (thetaSpan <= 1.0e-5) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float theta = lerp(theta0, theta1, rndf(seed));
+    float s = clamp(s0 + h * tan(theta), 0.0, segmentLength);
+    float3 p = ro + rd * s;
+    float density = heightFogDensity(p.y, worldPush.fogParams.x,
+            worldPush.fogParams.y, worldPush.fogParams.z);
+    if (density <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float transmittanceToP = exp(-heightFogOpticalDepth(ro.y, rd.y, s,
+            worldPush.fogParams.x, worldPush.fogParams.y, worldPush.fogParams.z));
+
+    float3 toL = sp - p;
+    float dist2 = dot(toL, toL);
+    if (dist2 < 1.0e-6) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float dist = sqrt(dist2);
+    float3 wi = toL / dist;
+    float cosL = max(0.0, dot(lightNormal, -wi));
+    if (cosL <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 vis = visibility(p, wi, dist * 0.999).transmittance;
+    if (max(vis.r, max(vis.g, vis.b)) <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float phase = hg(dot(rd, wi), worldPush.fogParams.w);
+    // Equiangular pdf_s = h / (d^2 * thetaSpan); its d^-2 cancels the emitter falloff exactly.
+    float distanceWeight = min(thetaSpan / h, 1.0e4);
+    float3 irradiance = le * (area * cosL * phase * distanceWeight);
+    return worldPush.fogAlbedo * irradiance * vis
+            * (gain * transmittanceToP * density / sourcePdf);
 }
 
 public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sampleIndex, inout NrdSignal nrd) {
@@ -182,6 +278,56 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
             throughput *= exp(-medium.current.extinction * payload.hitT);
         }
 
+        // Height fog + single-scattered celestial light along the primary camera segment. Only bounce 0
+        // contributes the camera's air column, and underwater segments are already handled by the medium
+        // stack, so the fog is an air-only primary-segment term attached to the pixel the denoisers key on.
+        if (bounce == 0 && worldPush.fogScatter.w > 0.0 && !medium.current.water) {
+            float fogDistance = payload.hitT;
+            float opticalDepth = heightFogOpticalDepth(ro.y, rd.y, fogDistance,
+                    worldPush.fogParams.x, worldPush.fogParams.y, worldPush.fogParams.z);
+            float fogTransmittance = exp(-opticalDepth);
+            float scatteredFraction = 1.0 - fogTransmittance;
+            if (scatteredFraction > 0.0) {
+                // Ambient term: the sky dome in the view direction, so distant terrain fades toward the
+                // sky it sits against instead of a flat fog colour.
+                SkyState fogSky = skyState(worldPush);
+                float3 ambientRadiance = bt709ToAcesCg(
+                        skyDomeRadiance(rd, fogSky, skyViewLut) + fogSky.airglowLuminance);
+                // Direct term: single-scattered dominant body light through the HG phase. One jittered
+                // shadow probe along the segment supplies visibility; averaging over frames and pixels
+                // turns the binary probe into soft shafts through leaves and openings.
+                float3 directRadiance = float3(0.0, 0.0, 0.0);
+                if (worldPush.fogScatter.x > 0.0) {
+                    float3 fogLightDir = celestialLight.dir;
+                    float fogPhase = hg(dot(rd, fogLightDir), worldPush.fogParams.w);
+                    float fogShade = 1.0;
+                    float cloudShade = 1.0;
+                    bool needProbe = (worldPush.fogScatter.z > 0.0
+                            && luminance(celestialLight.illuminance) > 1.0e-6)
+                            || worldPush.cloudParams.x > 0.5;
+                    if (needProbe) {
+                        float probeDistance = rndf(seed) * fogDistance;
+                        float3 probe = ro + rd * probeDistance;
+                        if (worldPush.fogScatter.z > 0.0 && luminance(celestialLight.illuminance) > 1.0e-6) {
+                            float3 vis = visibility(probe, fogLightDir, 10000.0).transmittance;
+                            fogShade = lerp(1.0, clamp(luminance(vis), 0.0, 1.0), worldPush.fogScatter.z);
+                        }
+                        cloudShade = cloudShadowAt(probe);
+                    }
+                    directRadiance = fogPhase * fogShade * cloudShade * celestialLight.illuminance;
+                }
+                float3 inScatter = scatteredFraction * worldPush.fogAlbedo
+                        * (ambientRadiance * worldPush.fogScatter.y
+                           + directRadiance * worldPush.fogScatter.x);
+                L += throughput * inScatter;
+                nrdDiffL += throughput * inScatter;
+            }
+            float3 localInScatter = localFogInScatter(ro, rd, fogDistance, seed, proposalSeed);
+            L += throughput * localInScatter;
+            nrdDiffL += throughput * localInScatter;
+            throughput *= fogTransmittance;
+        }
+
         float3 n = payloadNormal(); // oriented toward the incoming ray by the closest-hit
         float3 hitPos = ro + rd * payload.hitT;
         rayConeWidth = max(rayConeWidth + rayConeSpread * max(payload.hitT, 0.0), RAY_CONE_MIN_WIDTH);
@@ -293,7 +439,8 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
             if (ndl > 0.0) {
                 float3 shadowOrigin = hitPos + (signedNdl >= 0.0 ? n : -n) * SURF_BIAS;
                 float3 vis = visibility(shadowOrigin, lightDir, 10000.0).transmittance;
-                float3 shadowFree = throughput * albedo * INV_PI * celestialLight.illuminance * ndl;
+                float3 sunIlluminance = celestialLight.illuminance * cloudShadowAt(hitPos);
+                float3 shadowFree = throughput * albedo * INV_PI * sunIlluminance * ndl;
                 bool extractShadow = (worldPush.flags & FLAG_NRD_SHADOW_SPLIT) != 0u
                         && !medium.current.water && nrdShadowExtractable(vis);
                 if (extractShadow) {
@@ -373,6 +520,72 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
         float3 diffAlb = albedo * (1.0 - metal);
         float3 F0 = payload.f0;
 
+        // Rain/snow surface response (weatherParams). Wetness darkens porous albedo and fills
+        // micro-roughness; snow cover replaces upward faces with a bright rough layer; standing water
+        // pools on exposed flat ground into smooth low-F0 puddles. Only primary hits trace an upward sky
+        // ray to find shelter; secondary bounces assume exposure so reflections see the same wet world.
+        float winterMix = saturate(worldPush.weatherParams.x);
+        float snowMix = saturate(worldPush.weatherParams.y);
+        if ((winterMix > 0.001 || snowMix > 0.001) && payloadEmission() <= 0.0 && !medium.current.water) {
+            float exposure = 1.0;
+            if (bounce == 0) {
+                float3 upVis = skyVisibility(hitPos + n * SURF_BIAS + float3(0.0, 0.01, 0.0),
+                        float3(0.0, 1.0, 0.0), 128.0).transmittance;
+                exposure = saturate(luminance(upVis));
+            }
+            bool foliage = payloadFoliage();
+            bool entity = payloadEntity();
+            float2 pxz = hitPos.xz + worldPush.waterAnchor.xy + float2(0.0, hitPos.y * 0.37);
+            // Snow: settles in irregular patches on upward faces and keeps part of the underlying albedo
+            // pattern, so it reads as uneven cover rather than a uniform white repaint.
+            float snowTop = saturate((n.y - 0.55) / 0.45);
+            float snowMask = 0.0;
+            if (!foliage && !entity && snowTop > 0.0) {
+                float snowPattern = 0.55 * weatherNoise2(pxz * 0.21 + 3.7)
+                        + 0.45 * weatherNoise2(pxz * 0.67 + 9.1);
+                float snowCover = saturate(snowMix * exposure * snowTop * (0.15 + 1.4 * snowPattern));
+                snowMask = smoothstep(0.32, 0.72, snowCover) * 0.85;
+            }
+            float wetMask = saturate(winterMix * exposure) * (1.0 - snowMask);
+            // Wet porous surfaces darken and their roughness collapses toward a water film.
+            float wetBern = saturate(wetMask * 0.9);
+            albedo *= lerp(1.0, 0.62, wetBern);
+            float wetRough = lerp(rough, min(rough, 0.10), wetBern * 0.85);
+            float wetMetal = metal * (1.0 - 0.25 * wetBern);
+            float3 wetF0 = lerp(F0, float3(0.02, 0.02, 0.02), entity ? 0.0 : wetBern * 0.5);
+            rough = wetRough;
+            metal = wetMetal;
+            F0 = wetF0;
+            if (snowMask > 0.0) {
+                float3 snowAlbedo = float3(0.72, 0.76, 0.82) * (0.78 + 0.42 * luminance(albedo));
+                albedo = lerp(albedo, snowAlbedo, snowMask);
+                rough = lerp(rough, 0.85, snowMask);
+                metal *= 1.0 - snowMask;
+                F0 = lerp(F0, float3(0.04, 0.04, 0.04), snowMask);
+            }
+            // Puddles: small disconnected pools clustered in low basins instead of a uniform sheet. The
+            // basin octave decides where water gathers at all; the ripple octaves cut those areas into
+            // individual pools about a block or two across.
+            if (!foliage && !entity && snowMask < 0.99) {
+                float puddleStrength = saturate(worldPush.weatherParams.w);
+                float topness = saturate((n.y - 0.88) / 0.10);
+                float wetReady = saturate((wetMask - 0.25) / 0.55);
+                if (puddleStrength > 0.0 && topness > 0.0 && wetReady > 0.0) {
+                    float basin = weatherNoise2(pxz * 0.055 + 2.3);
+                    float ripples = 0.55 * weatherNoise2(pxz * 0.58)
+                            + 0.45 * weatherNoise2(pxz * 1.37 + 11.7);
+                    float threshold = lerp(1.0, 0.56, puddleStrength) + (basin - 0.55) * 0.55;
+                    float puddle = smoothstep(threshold - 0.05, threshold + 0.05, ripples)
+                            * topness * wetReady * (1.0 - snowMask);
+                    diffAlb *= 1.0 - 0.55 * puddle;
+                    rough = lerp(rough, 0.015, puddle);
+                    metal *= 1.0 - puddle;
+                    F0 = lerp(F0, float3(0.02, 0.02, 0.02), puddle);
+                }
+            }
+            diffAlb = albedo * (1.0 - metal);
+        }
+
         // Emissive surfaces (lava, glowstone, torches, ...) add radiance directly, colored by albedo.
         // RIS emitter NEE: the direct-hit emission term is gated only for emitters RIS actually samples
         // (payload emitter-in-list bit) — and then only off diffuse continuation rays (showCelestial
@@ -409,6 +622,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
         if (lightHalfAngle > 0.0) {
             lightDir = sampleSquare(lightDir, lightHalfAngle, seed);
         }
+        float3 sunIlluminance = celestialLight.illuminance * cloudShadowAt(hitPos);
         float ndl = max(0.0, dot(n, lightDir));
         if (ndl > 0.0) {
             VisibilityResult shadow = visibility(p, lightDir, 10000.0);
@@ -428,7 +642,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
             float G = ggxG1(ndv, rough) * ggxG1(ndl, rough); // separable Smith masking
             float3 F = fresnelSchlick(vdh, F0);
             float3 specBrdf = (D * G) * F / (4.0 * ndv * ndl); // Cook–Torrance specular
-            float3 shadowFree = throughput * (diffBrdf + specBrdf) * celestialLight.illuminance * ndl;
+            float3 shadowFree = throughput * (diffBrdf + specBrdf) * sunIlluminance * ndl;
             // SIGMA shadow split (primary surface only, binary shadows only): the unshadowed term and a
             // penumbra ray feed NRD SIGMA; the denoised shadow is multiplied back in the NRD composite.
             bool extractShadow = bounce == 0 && (worldPush.flags & FLAG_NRD_SHADOW_SPLIT) != 0u
@@ -440,8 +654,8 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
                             shadowHitDistance(p, lightDir, 10000.0), lightHalfAngle);
                 }
             } else if (max(vis.r, max(vis.g, vis.b)) > 0.0) {
-                float3 diffTerm = throughput * diffBrdf * celestialLight.illuminance * ndl * vis;
-                float3 specTerm = throughput * specBrdf * celestialLight.illuminance * ndl * vis;
+                float3 diffTerm = throughput * diffBrdf * sunIlluminance * ndl * vis;
+                float3 specTerm = throughput * specBrdf * sunIlluminance * ndl * vis;
                 L += diffTerm + specTerm;
                 if (nrdPrimaryPending) {
                     nrdPrimaryDiffDirect += diffTerm;
@@ -493,7 +707,7 @@ public float3 tracePath(PathSegment seg, uint2 pix, uint pixelIndex, uint sample
                 }
                 if (max(visB.r, max(visB.g, visB.b)) > 0.0) {
                     float cosT = dot(lightDir, rd);
-                    float3 term = throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl * celestialLight.illuminance * visB;
+                    float3 term = throughput * diffAlb * sss * SSS_STRENGTH * hg(cosT, SSS_G) * backNdl * sunIlluminance * visB;
                     L += term;
                     if (nrdPrimaryPending) {
                         nrdPrimaryDiffDirect += term;

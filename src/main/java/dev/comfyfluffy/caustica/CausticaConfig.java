@@ -60,7 +60,18 @@ public final class CausticaConfig {
             Rt.Entities.ENABLED, Rt.Entities.GLOW_ENABLED, Rt.EntityTextures.MAX_TEXTURES, Rt.Denoiser.MODE,
             Rt.Nrd.DIFFUSE_PREPASS_BLUR_RADIUS, Rt.Nrd.SPECULAR_PREPASS_BLUR_RADIUS, Rt.Nrd.MAX_BLUR_RADIUS,
             Rt.Nrd.MAX_ACCUMULATED_FRAMES, Rt.Fg.ENABLED,
-            Rt.Reflex.ENABLED, Rt.Exposure.MODE, Rt.Tonemap.GAMMA, Rt.FrameStats.ENABLED,
+            Rt.Reflex.ENABLED, Rt.Exposure.MODE, Rt.Tonemap.GAMMA,
+            Rt.Grade.ENABLED, Rt.Grade.CONTRAST, Rt.Grade.SATURATION, Rt.Grade.VIGNETTE,
+            Rt.Atmosphere.ENABLED, Rt.Atmosphere.DENSITY, Rt.Atmosphere.SCALE_HEIGHT,
+            Rt.Atmosphere.ANISOTROPY, Rt.Atmosphere.SUN_SCATTER, Rt.Atmosphere.SKY_SCATTER,
+            Rt.Atmosphere.SHAFTS, Rt.Atmosphere.LOCAL_LIGHT,
+            Rt.Numos.ENABLED, Rt.Numos.SKY, Rt.Numos.CLOUDS, Rt.Numos.BRIGHTNESS,
+            Rt.Numos.CLOUD_COVERAGE, Rt.Numos.CLOUD_DENSITY, Rt.Numos.CLOUD_ALTITUDE, Rt.Numos.CLOUD_SHADOW,
+            Rt.Wind.ENABLED, Rt.Wind.STRENGTH, Rt.Wind.SPEED,
+            Rt.Weather.ENABLED, Rt.Weather.WETNESS, Rt.Weather.PUDDLES, Rt.Weather.FOG, Rt.Weather.CLOUDS,
+            Rt.Lss.ENABLED, Rt.Lss.PRECIPITATION, Rt.Lss.PRECIPITATION_AMOUNT,
+            Rt.Lss.PRECIPITATION_RANGE, Rt.Lss.LIGHTNING,
+            Rt.FrameStats.ENABLED,
             Rt.Screenshots.EXR_ENABLED, Rt.Hdr.ENABLED, Ngx.PATH,
             Rt.Diagnostics.GPU_CRASH_DUMPS, Rt.Diagnostics.HEAVY_CRASH_DIAGNOSTICS, Rt.Diagnostics.TEST_GPU_CRASH,
         };
@@ -113,6 +124,42 @@ public final class CausticaConfig {
                         + " Set ris-candidates to 0 to disable it. stats, dump, and dump-radius are debugging options.");
         FILE.setComment("tonemap",
                 " Controls the final image. gamma: 1 is neutral; lower values brighten midtones.");
+        FILE.setComment("grade",
+                " Photographic grade applied before the look transform: contrast is a power curve around\n"
+                        + " 18% grey, saturation scales chroma about luminance, and vignette darkens the frame\n"
+                        + " corners. Tints are authored in the look package. Defaults come from the look package.");
+        FILE.setComment("atmosphere",
+                " Analytic height fog along the primary camera ray: density is extinction per block at sea\n"
+                        + " level, scale-height its e-folding height in blocks, anisotropy the Henyey-Greenstein\n"
+                        + " forward scattering, sun-scatter and sky-scatter scale the direct and ambient in-scatter,\n"
+                        + " and shafts (0..1) sets how strongly shadow rays along the view ray carve light shafts.\n"
+                        + " local-light scales single scattering from torches, lava and other glowing blocks\n"
+                        + " in the fog (0 disables it). Defaults come from the look package; enabled=false\n"
+                        + " turns the fog off.");
+        FILE.setComment("weather",
+                " Rain and snow coupling. wetness scales surface darkening/gloss and snow accumulation,\n"
+                        + " puddles sets how much rain pools on exposed flat ground, and fog/clouds scale how\n"
+                        + " strongly local precipitation thickens fog and overcast clouds. enabled=false turns\n"
+                        + " the whole weather response off.");
+        FILE.setComment("lss",
+                " LSS effects (VK_NV_ray_tracing_linear_swept_spheres). When supported by the GPU,\n"
+                        + " falling rain is drawn as thin capsule primitives and snow as small spheres\n"
+                        + " intersected by the hardware instead of camera-facing quads, lightning bolts are\n"
+                        + " emissive capsule chains that light the scene, and the fishing line is a hardware\n"
+                        + " capsule. enabled is the master switch (the fishing line follows it); precipitation\n"
+                        + " toggles rain/snow, amount scales how many particles spawn with the weather\n"
+                        + " intensity, range the radius in blocks of the camera-centred volume they spawn in,\n"
+                        + " and lightning the emissive bolts. On devices without the extension the vanilla-style\n"
+                        + " billboard paths render regardless.");
+        FILE.setComment("numos",
+                " Physically based sky and volumetric clouds.\n"
+                        + " enabled replaces Caustica's analytic sky with a physically based sky and\n"
+                        + " composites ray-marched volumetric clouds over the scene; sky and clouds select\n"
+                        + " which halves run. brightness scales sky radiance into Caustica's scene units\n"
+                        + " (raise it if the sky looks dim next to the lit world). cloud-coverage (0..1) is\n"
+                        + " the mean sky cover, cloud-density the optical thickness of the cloud layer and\n"
+                        + " cloud-altitude its base height in kilometres. cloud-shadow scales how much cloud\n"
+                        + " occlusion darkens direct sunlight (1 = full, 0 = no cloud shadows).");
         FILE.setComment("diagnostics",
                 " Crash diagnostics. gpu-crash-dumps writes Nsight Aftermath .nv-gpudmp and .json files to the\n"
                         + " game directory on device loss (open the .nv-gpudmp in Nsight Graphics).\n"
@@ -914,6 +961,140 @@ public final class CausticaConfig {
                     clampedFloat("caustica.rt.tonemap.gamma", "tonemap.gamma", 1.0f, 0.1f, 5.0f);
 
             private Tonemap() {
+            }
+        }
+
+        /**
+         * Photographic grade applied before the look transform. Contrast, saturation and vignette default
+         * to the look package's authored values so the package and the TOML file agree until edited here.
+         */
+        public static final class Grade {
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.grade.enabled", "grade.enabled", true);
+            public static final FloatSetting CONTRAST =
+                    clampedFloat("caustica.rt.grade.contrast", "grade.contrast",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().grade().contrast(),
+                            0.2f, 2.0f);
+            public static final FloatSetting SATURATION =
+                    clampedFloat("caustica.rt.grade.saturation", "grade.saturation",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().grade().saturation(),
+                            0.0f, 2.0f);
+            public static final FloatSetting VIGNETTE =
+                    clampedFloat("caustica.rt.grade.vignette", "grade.vignette",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().grade().vignette(),
+                            0.0f, 1.0f);
+
+            private Grade() {
+            }
+        }
+
+        /** Analytic height fog and light shafts along the primary camera ray. */
+        public static final class Atmosphere {
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.atmosphere.enabled", "atmosphere.enabled", true);
+            public static final FloatSetting DENSITY =
+                    clampedFloat("caustica.rt.atmosphere.density", "atmosphere.density",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().density(),
+                            0.0f, 0.05f);
+            public static final FloatSetting SCALE_HEIGHT =
+                    clampedFloat("caustica.rt.atmosphere.scaleHeight", "atmosphere.scale-height",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().scaleHeight(),
+                            1.0f, 512.0f);
+            public static final FloatSetting ANISOTROPY =
+                    clampedFloat("caustica.rt.atmosphere.anisotropy", "atmosphere.anisotropy",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().anisotropy(),
+                            -0.95f, 0.95f);
+            public static final FloatSetting SUN_SCATTER =
+                    clampedFloat("caustica.rt.atmosphere.sunScatter", "atmosphere.sun-scatter",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().sunScatter(),
+                            0.0f, 4.0f);
+            public static final FloatSetting SKY_SCATTER =
+                    clampedFloat("caustica.rt.atmosphere.skyScatter", "atmosphere.sky-scatter",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().skyScatter(),
+                            0.0f, 4.0f);
+            public static final FloatSetting SHAFTS =
+                    clampedFloat("caustica.rt.atmosphere.shafts", "atmosphere.shafts",
+                            dev.comfyfluffy.caustica.rt.RtLookPackage.current().atmosphere().shaftVisibility(),
+                            0.0f, 1.0f);
+            public static final FloatSetting LOCAL_LIGHT =
+                    clampedFloat("caustica.rt.atmosphere.localLight", "atmosphere.local-light", 1.0f, 0.0f, 4.0f);
+
+            private Atmosphere() {
+            }
+        }
+
+        /** Leaf and plant wind sway (shader-space foliage deformation, see wind.slang). */
+        public static final class Wind {
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.wind.enabled", "wind.enabled", true);
+            public static final FloatSetting STRENGTH =
+                    clampedFloat("caustica.rt.wind.strength", "wind.strength", 1.0f, 0.0f, 3.0f);
+            public static final FloatSetting SPEED =
+                    clampedFloat("caustica.rt.wind.speed", "wind.speed", 1.0f, 0.0f, 3.0f);
+
+            private Wind() {
+            }
+        }
+
+        /** Rain/snow coupling: wet and snowy surfaces, puddles, overcast fog/clouds and storm wind. */
+        public static final class Weather {
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.weather.enabled", "weather.enabled", true);
+            public static final FloatSetting WETNESS =
+                    clampedFloat("caustica.rt.weather.wetness", "weather.wetness", 1.0f, 0.0f, 2.0f);
+            public static final FloatSetting PUDDLES =
+                    clampedFloat("caustica.rt.weather.puddles", "weather.puddles", 0.8f, 0.0f, 1.0f);
+            public static final FloatSetting FOG =
+                    clampedFloat("caustica.rt.weather.fog", "weather.fog", 1.0f, 0.0f, 2.0f);
+            public static final FloatSetting CLOUDS =
+                    clampedFloat("caustica.rt.weather.clouds", "weather.clouds", 1.0f, 0.0f, 2.0f);
+
+            private Weather() {
+            }
+        }
+
+        /**
+         * LSS effects (VK_NV_ray_tracing_linear_swept_spheres): hardware-intersected rain capsules and
+         * snow spheres, the ray-traced fishing line, and emissive lightning chains. Devices without
+         * the extension render the vanilla-style billboard/fallback paths regardless of these
+         * settings; everything here is read per frame and safe to change live.
+         */
+        public static final class Lss {
+            /** Master switch for every LSS effect (the fishing line follows this too). */
+            public static final BooleanSetting ENABLED =
+                    bool("caustica.rt.lss.enabled", "lss.enabled", true);
+            /** Ray-traced rain/snow replacing the vanilla billboard drops. */
+            public static final BooleanSetting PRECIPITATION =
+                    bool("caustica.rt.lss.precipitation", "lss.precipitation", true);
+            public static final FloatSetting PRECIPITATION_AMOUNT =
+                    clampedFloat("caustica.rt.lss.precipitationAmount", "lss.precipitation-amount", 1.0f, 0.0f, 2.0f);
+            public static final FloatSetting PRECIPITATION_RANGE =
+                    clampedFloat("caustica.rt.lss.precipitationRange", "lss.precipitation-range", 24.0f, 8.0f, 48.0f);
+            /** Emissive lightning chains visible (and lighting the scene) in the ray-traced world. */
+            public static final BooleanSetting LIGHTNING =
+                    bool("caustica.rt.lss.lightning", "lss.lightning", true);
+
+            private Lss() {
+            }
+        }
+
+        /** NUMOS sky + volumetric cloud renderer bridge (stage 1: sky misses and screen clouds). */
+        public static final class Numos {
+            public static final BooleanSetting ENABLED = bool("caustica.rt.numos.enabled", "numos.enabled", true);
+            public static final BooleanSetting SKY = bool("caustica.rt.numos.sky", "numos.sky", true);
+            public static final BooleanSetting CLOUDS = bool("caustica.rt.numos.clouds", "numos.clouds", true);
+            public static final FloatSetting BRIGHTNESS =
+                    clampedFloat("caustica.rt.numos.brightness", "numos.brightness", 1.0f, 0.02f, 8.0f);
+            public static final FloatSetting CLOUD_COVERAGE =
+                    clampedFloat("caustica.rt.numos.cloudCoverage", "numos.cloud-coverage", 0.54f, 0.0f, 1.0f);
+            public static final FloatSetting CLOUD_DENSITY =
+                    clampedFloat("caustica.rt.numos.cloudDensity", "numos.cloud-density", 20.0f, 0.0f, 80.0f);
+            public static final FloatSetting CLOUD_ALTITUDE =
+                    clampedFloat("caustica.rt.numos.cloudAltitude", "numos.cloud-altitude", 1.3f, 0.3f, 8.0f);
+            public static final FloatSetting CLOUD_SHADOW =
+                    clampedFloat("caustica.rt.numos.cloudShadow", "numos.cloud-shadow", 0.3f, 0.0f, 1.0f);
+
+            private Numos() {
             }
         }
 

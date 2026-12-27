@@ -59,6 +59,8 @@ import dev.comfyfluffy.caustica.rt.material.RtMaterialOverrides;
 import dev.comfyfluffy.caustica.rt.material.RtMaterialRegistry;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDebugPresentPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtBloomPipeline;
+import dev.comfyfluffy.caustica.rt.pipeline.RtNumosBridge;
+import dev.comfyfluffy.caustica.rt.numos.NumosRuntime;
 import dev.comfyfluffy.caustica.rt.pipeline.RtSkyLut;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDisplayPipeline;
 import dev.comfyfluffy.caustica.rt.pipeline.RtDlssFg;
@@ -75,6 +77,8 @@ import dev.comfyfluffy.caustica.rt.terrain.RtTerrain;
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -236,6 +240,14 @@ public final class RtComposite {
     private int fgInterpH = -1;
     private int fgInterpFormat = Integer.MIN_VALUE;
     private boolean fgReset = true;
+
+    /**
+     * Drops DLSS-FG temporal history on the next evaluate. Called when the screen or world changes so the first
+     * generated frame after a menu, pause screen, or world load does not interpolate against stale history.
+     */
+    public void requestFgReset() {
+        fgReset = true;
+    }
     private final Matrix4f fgClipToPrev = new Matrix4f();
     private final Matrix4f fgPrevToClip = new Matrix4f();
     private final Matrix4f fgMatTmp = new Matrix4f();
@@ -263,6 +275,35 @@ public final class RtComposite {
     // Display-res RT image the display mapper reads: DLSS-RR (denoise+upscale), DLSS-SR (upscale only) or a
     // linear blit of `output` when neither upscaler is usable.
     private RtImage rrOutput;
+    private RtImage numosOutput;
+    private RtNumosBridge numosBridge;
+    private final Matrix4f numosPrevView = new Matrix4f();
+    private final Matrix4f numosPrevProj = new Matrix4f();
+    private final Matrix4f numosProj = new Matrix4f();
+    // Full world-to-view matrices (rotation plus camera translation in world blocks) for NUMOS: its cloud
+    // temporal reprojection places history points from the camera position in the view matrix, and its
+    // atmosphere needs a camera altitude above the ground datum, so it gets absolute world coordinates.
+    private final Matrix4f numosView = new Matrix4f();
+    private final Matrix4f numosPrevViewFull = new Matrix4f();
+    private float numosPrevCamX;
+    private float numosPrevCamY;
+    private float numosPrevCamZ;
+    private boolean numosHasPrev;
+    private boolean numosSettingsInit;
+    private float numosCloudCoverage = -1f;
+    private float numosCloudDensity = -1f;
+    private float numosCloudAltitude = -1f;
+    private long numosLastNanos;
+    private int numosFrame;
+    // Client weather state (rain wetness, snow cover, local precipitation) shared by surfaces, fog and clouds.
+    private final RtWeather weather = new RtWeather();
+    private long weatherLastNanos;
+    // Camera-centred world-space cloud sun transmittance map, projected from NUMOS's cloud shadow
+    // map before the world trace and sampled by the world pipeline for sun NEE and fog shafts.
+    private static final int CLOUD_SHADOW_MAP_SIZE = 256;
+    private static final float CLOUD_SHADOW_HALF_EXTENT = 1024f;
+    private RtImage cloudShadowMap;
+    private long cloudShadowSampler;
     private final RtExposure exposure = new RtExposure();
 
     // Trace + guide buffers run at render res; composite (display-mapping) runs at display res.
@@ -320,6 +361,17 @@ public final class RtComposite {
     // RtAccel.TlasRing — replaces the old create-and-defer-destroy-per-frame churn whose VMA slow path
     // showed up as rare multi-ms prepareTlas spikes).
     private final RtAccel.TlasRing tlasRing = new RtAccel.TlasRing();
+
+    // LSS precipitation pool (rain capsules / snow spheres), created lazily on the first raining frame
+    // and torn down with the composite. Null when the device lacks VK_NV_ray_tracing_linear_swept_spheres
+    // or the precipitation setting is off (the billboard particle path covers all particles then).
+    private RtPrecipitation precipitation;
+
+    // LSS thin-line pool (fishing line), same lazy ring-slot pattern as precipitation.
+    private RtLssLines lssLines;
+
+    // LSS emissive lightning chain pool, same lazy ring-slot pattern.
+    private RtLssLightning lssLightning;
 
     // This frame's TLAS handle, published after prepareTlas so the world-overlay pass (block outline's
     // rayQueryEXT occlusion test) can bind the exact same acceleration structure the primary trace used —
@@ -508,6 +560,22 @@ public final class RtComposite {
             failed = false;
             CausticaMod.LOGGER.info("RT failure latch cleared by render-state invalidation; retrying RT");
         }
+    }
+
+    // NUMOS builds camera rays from a y-up NDC (cameraScreenUVToNDC: 1 - 2 * uv.y), while the RT world
+    // trace uses the captured projection with a y-down NDC (2 * uv - 1). NUMOS also evaluates its rays
+    // at clip z = +1 assuming that is the far plane; the captured Minecraft projection is reverse-Z
+    // (z = 0 far at infinity, z = 1 near). Left as reverse-Z, a ray would pivot at the near plane,
+    // where the view-bobbing pose folded into the projection has a large view-space translation
+    // (~blocks against a 0.05 near plane): the whole sky swung sideways with every step while the
+    // trace (far minus near, translation cancels) stayed put. Map NUMOS z = +1 onto clip z = 0 so the
+    // ray point is the far direction at infinity and the bob translation drops out.
+    private static final Matrix4f NUMOS_CLIP_Y_FLIP = new Matrix4f().scaling(1f, -1f, 1f);
+    private static final Matrix4f NUMOS_FAR_Z_AT_CLIP_FAR =
+            new Matrix4f().m22(-2f).m32(1f); // z' = w - 2 z: z=0 -> +1, z=1 -> -1
+
+    private static Matrix4f numosProjection(Matrix4f dst, Matrix4fc projection) {
+        return dst.set(NUMOS_CLIP_Y_FLIP).mul(NUMOS_FAR_Z_AT_CLIP_FAR).mul(projection);
     }
 
     /** Capture the frame's camera for the next composite. Called from GameRendererMixin. */
@@ -737,11 +805,16 @@ public final class RtComposite {
                 skyLut = RtSkyLut.create(ctx);
             }
             bindlessTextureCapacity = RtEntityTextures.maxTextures();
+            // The LSS hit-shader variants carry the SPV_NV_linear_swept_spheres capability, which
+            // vkCreateRayTracingPipelinesKHR rejects on devices without the extension, so the base
+            // variants (LSS branches compiled out) are loaded whenever the extension is not enabled.
+            boolean lssShaders = RtDeviceBringup.lssEnabled();
             worldPipeline = RtPipeline.create(ctx, new String[]{
                             RtDeviceBringup.worldPrimaryRaygenShader(),
                             RtDeviceBringup.worldRaygenShader()},
                     new String[]{"sky.rmiss.spv", "guide.rmiss.spv"},
-                    "closest_hit.rchit.spv", "any_hit.rahit.spv",
+                    lssShaders ? "closest_hit_lss.rchit.spv" : "closest_hit.rchit.spv",
+                    lssShaders ? "any_hit_lss.rahit.spv" : "any_hit.rahit.spv",
                     WorldPushConstantsData.BYTE_SIZE, bindlessTextureCapacity);
             // Per-frame world data lives in this BDA ring; the pipeline pushes its address and hot fields.
             if (pushRing == null) {
@@ -754,6 +827,10 @@ public final class RtComposite {
             if (output != null) {
                 worldPipeline.setStorageImage(output.view);
                 bindGuideImages();
+            }
+            if (cloudShadowMap == null) {
+                cloudShadowMap = ctx.createStorageImage(CLOUD_SHADOW_MAP_SIZE, CLOUD_SHADOW_MAP_SIZE,
+                        VK10.VK_FORMAT_R16_SFLOAT, "NUMOS cloud shadow map");
             }
             bindWorldTextures(ctx);
             reloadRebindRequested = false;
@@ -812,6 +889,9 @@ public final class RtComposite {
                 worldPipeline.setSkyLuts(skyLut.skyViewView(), skyLut.transmittanceView(),
                         skyLut.sampler());
             }
+        }
+        if (cloudShadowMap != null) {
+            worldPipeline.setCloudShadowMap(cloudShadowMap.view, cloudShadowSampler(ctx));
         }
         setCelestialUvAtlas(celView);
         // Atlas UVs and material IDs are one resource epoch. Drop old terrain as a unit rather than
@@ -939,6 +1019,14 @@ public final class RtComposite {
             rrOutput.destroy();
             rrOutput = null;
         }
+        if (numosOutput != null) {
+            numosOutput.destroy();
+            numosOutput = null;
+        }
+        if (numosBridge != null) {
+            numosBridge.destroy();
+            numosBridge = null;
+        }
     }
 
     /** Whether the denoiser selector asks for NRD (REBLUR on the DLSS-SR path). */
@@ -1054,6 +1142,16 @@ public final class RtComposite {
         nrdPenumbra = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16_SFLOAT, "NRD shadow penumbra " + renderW + "x" + renderH);
         // Display-res RT image the display mapper reads. Always present (DLSS-RR target, or blit-upscale fallback).
         rrOutput = ctx.createStorageImage(width, height, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "DLSS-RR output " + width + "x" + height);
+        // Trace resolution: the NUMOS composite runs before the upscaler, so the sky and clouds are
+        // reconstructed together with the terrain by DLSS instead of being masked in at display res.
+        numosOutput = ctx.createStorageImage(renderW, renderH, VK10.VK_FORMAT_R16G16B16A16_SFLOAT, "NUMOS composite " + renderW + "x" + renderH);
+        numosHasPrev = false;
+        numosSettingsInit = false;
+        numosCloudCoverage = -1f;
+        numosCloudDensity = -1f;
+        numosCloudAltitude = -1f;
+        weather.reset();
+        weatherLastNanos = 0L;
         nrdRequestedAtBuild = nrdRequested();
         nrd = null;
         if (nrdRequestedAtBuild && renderSizeUpscaler == UPSCALER_SR) {
@@ -1202,6 +1300,28 @@ public final class RtComposite {
             // ripple pattern stays fixed in the world as the player moves and the rebase origin shifts.
             Float4 waterAnchor = new Float4(terrain.blockX & WATER_ANCHOR_MASK,
                     terrain.blockZ & WATER_ANCHOR_MASK, priorWaterWaveTime, 0f);
+            // Weather coupling. The state builds/dries in real time from the client level's rain and
+            // snow; every consumer below scales it by its own config control, with ENABLED as master.
+            long weatherNow = System.nanoTime();
+            float weatherDt = weatherLastNanos == 0L ? 1f / 60f
+                    : Math.min(0.1f, (weatherNow - weatherLastNanos) * 1.0e-9f);
+            weatherLastNanos = weatherNow;
+            if (level != null) {
+                weather.update(level, cameraBlockPos, weatherDt);
+            } else {
+                weather.reset();
+            }
+            boolean weatherEnabled = CausticaConfig.Rt.Weather.ENABLED.value();
+            float weatherWetScale = weatherEnabled ? CausticaConfig.Rt.Weather.WETNESS.value() : 0f;
+            float weatherWetness = weather.wetness * weatherWetScale;
+            float weatherSnow = weather.snowCover * weatherWetScale;
+            float weatherPrecip = weather.precipitation * (weatherEnabled ? 1f : 0f);
+            float weatherFogGain = weatherEnabled ? CausticaConfig.Rt.Weather.FOG.value() : 0f;
+            float weatherCloudGain = weatherEnabled ? CausticaConfig.Rt.Weather.CLOUDS.value() : 0f;
+            float weatherPuddles = weatherEnabled ? CausticaConfig.Rt.Weather.PUDDLES.value() : 0f;
+            // Rain-time wind is a steady level: it follows the slowly smoothed precipitation (building
+            // and easing over the whole weather event) with no gust oscillation on top.
+            float storm = weatherEnabled ? weather.stormWind : 0f;
 
             // Rebuild the TLAS this frame from static section instances merged with dynamic entity
             // instances, bind it into the pipeline's descriptor ring, record the build, then barrier so
@@ -1219,6 +1339,62 @@ public final class RtComposite {
             // resolved slot rides along with the uploadPending() call right below.
             BreakEntry[] breaking = breakingEntries(terrain);
             SkyPush sky = skyPush();
+            RtLookPackage.Atmosphere atmosphere = LOOK.atmosphere();
+            boolean fogEnabled = CausticaConfig.Rt.Atmosphere.ENABLED.value()
+                    && CausticaConfig.Rt.Atmosphere.DENSITY.value() > 0f;
+            float seaLevel = level != null ? level.getSeaLevel() : 63f;
+            float baseFogDensity = fogEnabled ? CausticaConfig.Rt.Atmosphere.DENSITY.value() : 0f;
+            float fogDensity = fogEnabled
+                    ? Math.min(baseFogDensity * (1f + weatherPrecip * 0.9f * weatherFogGain), 0.08f) : 0f;
+            Float4 fogParams = new Float4(
+                    fogDensity,
+                    seaLevel - terrain.blockY,
+                    CausticaConfig.Rt.Atmosphere.SCALE_HEIGHT.value(),
+                    CausticaConfig.Rt.Atmosphere.ANISOTROPY.value());
+            Float4 fogScatter = new Float4(
+                    CausticaConfig.Rt.Atmosphere.SUN_SCATTER.value(),
+                    CausticaConfig.Rt.Atmosphere.SKY_SCATTER.value(),
+                    CausticaConfig.Rt.Atmosphere.SHAFTS.value(),
+                    fogEnabled ? 1f : 0f);
+            RtLookPackage.Color3 fogAlbedo = atmosphere.albedo();
+            // Vegetation wind field (wind.slang): shares the wrapped monotonic animation clock the
+            // water domain uses. Strength 0 disables the field outright (alpha test stays static).
+            float windStrength = CausticaConfig.Rt.Wind.ENABLED.value()
+                    ? CausticaConfig.Rt.Wind.STRENGTH.value() * (1f + storm * 0.30f) : 0f;
+            // Speed must stay strictly constant across a session: the field phase is time * speed, and
+            // any speed change (time is ~3600 s) would teleport the whole wind field by time * delta —
+            // visible as plants jumping. Storm only scales the amplitude above, which ramps smoothly.
+            float windSpeed = CausticaConfig.Rt.Wind.ENABLED.value()
+                    ? CausticaConfig.Rt.Wind.SPEED.value() : 1f;
+            Float4 windParams = new Float4(
+                    waterWaveTime,
+                    windStrength,
+                    windSpeed,
+                    (float) terrain.blockY); // terrain rebase origin Y for world-space root spans
+            // Cloud shadows: project the previous frame's NUMOS cloud shadow map into a camera-centred
+            // world-space transmittance image before tracing. The world shader offsets its lookup by
+            // camDelta, so the map stays pinned to the world while the camera moves.
+            boolean cloudShadowRecorded = false;
+            NumosRuntime numosRt = NumosRuntime.INSTANCE;
+            if (CausticaConfig.Rt.Numos.ENABLED.value() && CausticaConfig.Rt.Numos.CLOUDS.value()
+                    && numosHasPrev && numosRt.ready() && numosRt.argsAddress != 0L && numosRt.argsSize > 0
+                    && numosRt.cloudShadowMapView != 0L && cloudShadowMap != null) {
+                if (numosBridge == null) {
+                    numosBridge = RtNumosBridge.create(ctx, renderW, renderH);
+                }
+                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                cloudShadowRecorded = numosBridge.recordCloudShadow(cmd, numosRt, cloudShadowMap.view,
+                        numosPrevCamX, numosPrevCamY, numosPrevCamZ, CLOUD_SHADOW_HALF_EXTENT);
+                if (cloudShadowRecorded) {
+                    VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                }
+            }
+            Float4 fogLocal = new Float4(
+                    CausticaConfig.Rt.Atmosphere.LOCAL_LIGHT.value(), 0f, 0f, 0f);
+            Float4 cloudParams = new Float4(
+                    cloudShadowRecorded ? 1f : 0f,
+                    cloudShadowRecorded ? 1f / (2f * CLOUD_SHADOW_HALF_EXTENT) : 0f,
+                    CausticaConfig.Rt.Numos.CLOUD_SHADOW.value(), 0f);
             new WorldPushData(
                     frameInvViewProj,
                     new Float3((float) (camX - terrain.blockX), (float) (camY - terrain.blockY),
@@ -1254,22 +1430,73 @@ public final class RtComposite {
                     CausticaConfig.Rt.Lights.RIS_CANDIDATES.value(),
                     // Must be the SAME value the exposure resolve divides out this frame (it reads it
                     // from the same RtExposure accessor), or the two stop cancelling.
-                    exposure.preExposure()
+                    exposure.preExposure(),
+                    fogParams,
+                    fogScatter,
+                    new Float3(fogAlbedo.r(), fogAlbedo.g(), fogAlbedo.b()),
+                    windParams,
+                    fogLocal,
+                    cloudParams,
+                    new Float4(weatherWetness, weatherSnow, weatherPrecip, weatherPuddles)
             ).write(push);
             pushBuf.flush(0L, WORLD_PUSH_SIZE);
             // Upload any entity textures registered this frame into the bindless set before the trace.
             RtEntityTextures.INSTANCE.uploadPending(active, atlasSampler(ctx));
             // Build the entity BLAS, the TLAS that references it and the terrain BLAS, then the trace.
             // Barriers separate each stage; the graphics-use timeline guards resource reuse.
+            // Nearby wind sections deform their real vertices on the CPU and refit their updatable wind BLAS
+            // ring slots in place before the TLAS rebuild picks up each section's rotated slot address.
+            boolean windRecorded = terrain.recordWindFrame(ctx, cmd, graphicsUse, graphicsUseWaiter,
+                    camX, camZ, waterWaveTime, windStrength, windSpeed);
+            // LSS precipitation: simulate + rewrite the current ring slot and prepare its refit/build
+            // ops before the BLAS barrier. The TLAS gets one primary-only instance referencing the
+            // slot; when idle this returns an empty frame and nothing else changes.
+            RtPrecipitation.Frame precipFrame = precipitationFrame(ctx, graphicsUse, graphicsUseWaiter,
+                    weather, storm, camX, camY, camZ, terrain.blockX, terrain.blockY, terrain.blockZ,
+                    waterWaveTime, weatherDt);
+            boolean precipRecorded = !precipFrame.blasOps().isEmpty();
+            RtLssLines.Frame lssLineFrame = lssLinesFrame(ctx, graphicsUse, graphicsUseWaiter,
+                    terrain.blockX, terrain.blockY, terrain.blockZ);
+            boolean lssLineRecorded = !lssLineFrame.blasOps().isEmpty();
+            RtLssLightning.Frame lssBoltFrame = lssBoltsFrame(ctx, graphicsUse, graphicsUseWaiter,
+                    terrain.blockX, terrain.blockY, terrain.blockZ);
+            boolean lssBoltRecorded = !lssBoltFrame.blasOps().isEmpty();
             if (!fe.blas().isEmpty()) {
                 try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("entity.blasRecord")) {
                     RtAccel.recordBlasBuilds(ctx, cmd, fe.blas());
                 }
-                VulkanCommandEncoder.memoryBarrier(cmd, stack); // entity BLAS writes visible to the TLAS build
+            }
+            if (precipRecorded || lssLineRecorded || lssBoltRecorded) {
+                try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("precip.blasRecord")) {
+                    if (precipRecorded) {
+                        RtAccel.recordBlasBuilds(ctx, cmd, precipFrame.blasOps());
+                    }
+                    if (lssLineRecorded) {
+                        RtAccel.recordBlasBuilds(ctx, cmd, lssLineFrame.blasOps());
+                    }
+                    if (lssBoltRecorded) {
+                        RtAccel.recordBlasBuilds(ctx, cmd, lssBoltFrame.blasOps());
+                    }
+                }
+            }
+            if (windRecorded || !fe.blas().isEmpty() || precipRecorded || lssLineRecorded || lssBoltRecorded) {
+                VulkanCommandEncoder.memoryBarrier(cmd, stack); // BLAS writes visible to the TLAS build
             }
             RtAccel.PreparedTlas frameTlas;
             try (RtFrameStats.Scope ignored = RtFrameStats.FRAME.stage("frame.prepareTlas")) {
-                frameTlas = RtAccel.prepareTlas(ctx, fe.baseInstances(), fe.dynamicInstances(), tlasRing,
+                List<RtAccel.Instance> dynamicInstances = fe.dynamicInstances();
+                if (!precipFrame.instances().isEmpty() || !lssLineFrame.instances().isEmpty()
+                        || !lssBoltFrame.instances().isEmpty()) {
+                    List<RtAccel.Instance> merged = new ArrayList<>(dynamicInstances.size()
+                            + precipFrame.instances().size() + lssLineFrame.instances().size()
+                            + lssBoltFrame.instances().size());
+                    merged.addAll(dynamicInstances);
+                    merged.addAll(precipFrame.instances());
+                    merged.addAll(lssLineFrame.instances());
+                    merged.addAll(lssBoltFrame.instances());
+                    dynamicInstances = merged;
+                }
+                frameTlas = RtAccel.prepareTlas(ctx, fe.baseInstances(), dynamicInstances, tlasRing,
                         graphicsUse);
             }
             active.setTlas(frameTlas.accel.handle, graphicsUse, graphicsUseWaiter);
@@ -1330,13 +1557,114 @@ public final class RtComposite {
                 }
                 VulkanCommandEncoder.memoryBarrier(cmd, stack);
             }
+
+            // NUMOS sky + cloud composite runs at trace resolution on the post-denoise trace color,
+            // before the upscaler: the sky and the terrain share one image there, so DLSS reconstructs
+            // the silhouette itself. Masking sky pixels at display res from the lower-res depth guide
+            // left a flickering, blocky rim along world silhouettes.
+            RtImage upscaleSource = output;
+            if (CausticaConfig.Rt.Numos.ENABLED.value() && NumosRuntime.INSTANCE.ensureReady(ctx)) {
+                try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "Sky and clouds")) {
+                    if (numosBridge == null) {
+                        numosBridge = RtNumosBridge.create(ctx, renderW, renderH);
+                    }
+                    NumosRuntime rt = NumosRuntime.INSTANCE;
+                    float noonTilt = (float) Math.toRadians(LOOK.sky().sunNoonSouthTiltDegrees());
+                    float sunAngle = sky.celestial().x();
+                    float sdx = -(float) Math.sin(sunAngle);
+                    float sdy = (float) (Math.cos(noonTilt) * Math.cos(sunAngle));
+                    float sdz = (float) (Math.sin(noonTilt) * Math.cos(sunAngle));
+                    float elevation = (float) Math.toDegrees(Math.asin(Math.clamp(sdy, -1f, 1f)));
+                    float azimuth = (float) Math.toDegrees(Math.atan2(sdx, sdz));
+                    rt.setSetting("rtx.atmosphere.timeCycleEnable", "false");
+                    rt.setSetting("rtx.atmosphere.sunElevation", Float.toString(elevation));
+                    rt.setSetting("rtx.atmosphere.sunRotation", Float.toString(azimuth));
+                    if (!numosSettingsInit) {
+                        rt.setSetting("rtx.atmosphere.unitsPerMeter", "1.0");
+                        numosSettingsInit = true;
+                    }
+                    // Rain and snow overcast the NUMOS cloud layer: increase coverage and optical density
+                    // on top of the user cloud settings; when precipitation clears they snap back.
+                    float coverage = Math.clamp(CausticaConfig.Rt.Numos.CLOUD_COVERAGE.value()
+                            + weatherPrecip * weatherCloudGain * 0.28f, 0f, 1f);
+                    if (coverage != numosCloudCoverage) {
+                        numosCloudCoverage = coverage;
+                        rt.setSetting("rtx.atmosphere.cloudCoverageMean", Float.toString(coverage));
+                    }
+                    float density = CausticaConfig.Rt.Numos.CLOUD_DENSITY.value()
+                            * (1f + weatherPrecip * weatherCloudGain * 1.3f);
+                    if (density != numosCloudDensity) {
+                        numosCloudDensity = density;
+                        rt.setSetting("rtx.atmosphere.cloudDensity", Float.toString(density));
+                    }
+                    float altitude = CausticaConfig.Rt.Numos.CLOUD_ALTITUDE.value();
+                    if (altitude != numosCloudAltitude) {
+                        numosCloudAltitude = altitude;
+                        rt.setSetting("rtx.atmosphere.cloudBaseHeightMeters", Float.toString(altitude * 1000f));
+                    }
+                    long nanos = System.nanoTime();
+                    float dt = numosLastNanos == 0L ? 1f / 60f : Math.min(0.1f, (nanos - numosLastNanos) * 1.0e-9f);
+                    numosLastNanos = nanos;
+                    float numosCamX = (float) camX;
+                    float numosCamY = (float) camY;
+                    float numosCamZ = (float) camZ;
+                    numosView.set(frameViewRotation).translate(-numosCamX, -numosCamY, -numosCamZ);
+                    numosPrevViewFull.set(numosHasPrev ? numosPrevView : frameViewRotation)
+                            .translate(numosHasPrev ? -numosPrevCamX : -numosCamX,
+                                    numosHasPrev ? -numosPrevCamY : -numosCamY,
+                                    numosHasPrev ? -numosPrevCamZ : -numosCamZ);
+                    boolean started = rt.beginFrame(cmd.address(), numosFrame, dt, !numosHasPrev, false,
+                            renderW, renderH, renderW, renderH, numosView,
+                            numosProjection(numosProj, frameProjection),
+                            numosPrevViewFull,
+                            numosHasPrev ? numosPrevProj : numosProj,
+                            0f, 0f, 0.05f, true, 1.0f,
+                            numosCamX, numosCamY, numosCamZ,
+                            -frameViewRotation.m02(), -frameViewRotation.m12(), -frameViewRotation.m22());
+                    if (started) {
+                        rt.setLinearViewZ(numosBridge.linearViewZImage(), renderW, renderH);
+                        numosBridge.recordDepth(cmd, gViewZ.view, renderW, renderH);
+                        VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                        rt.dispatchPostDepth();
+                        VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                        boolean haveOutputs = rt.readOutputs();
+                        rt.endFrame();
+                        numosFrame++;
+                        numosPrevView.set(frameViewRotation);
+                        numosPrevProj.set(numosProj);
+                        numosPrevCamX = numosCamX;
+                        numosPrevCamY = numosCamY;
+                        numosPrevCamZ = numosCamZ;
+                        numosHasPrev = true;
+                        if (haveOutputs && rt.outputsComplete(true)) {
+                            boolean clouds = CausticaConfig.Rt.Numos.CLOUDS.value() && rt.cloudCompositeActive;
+                            boolean skyOn = CausticaConfig.Rt.Numos.SKY.value();
+                            if (skyOn || clouds) {
+                                // NUMOS emits radiances scaled by FrameOutputs::radianceScale (1.0 in
+                                // daylight, power-of-two night gain otherwise). Its daylight levels are
+                                // already photographic (bright sky near key), the same domain the trace
+                                // target stores after pre-exposure, so divide only the internal scale
+                                // back out and apply user brightness.
+                                float scale = Math.max(rt.radianceScale, 1.0e-6f);
+                                float skyDim = 1f - Math.clamp(weatherPrecip * weatherCloudGain * 0.22f, 0f, 0.30f);
+                                float gain = CausticaConfig.Rt.Numos.BRIGHTNESS.value() / scale * skyDim;
+                                numosBridge.recordComposite(cmd, output.view, numosOutput.view, rt,
+                                        gain, skyOn, clouds, numosFrame);
+                                VulkanCommandEncoder.memoryBarrier(cmd, stack);
+                                upscaleSource = numosOutput;
+                            }
+                        }
+                    }
+                }
+            }
+
             // DLSS-RR denoise + upscale. The RT pass wrote noisy color (render res) + guides;
             // RR reads them and writes the display-res denoised result straight into rrOutput.
             if (renderSizeUpscaler == UPSCALER_RR
                     && RtDlssRr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-RR evaluate");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.dlssRr")) {
-                    upscalerDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, gAlbedo,
+                    upscalerDone = RtDlssRr.INSTANCE.evaluate(cmd.address(), upscaleSource, gDepth, gMotion, gAlbedo,
                             gSpecAlbedo, gNormal, gSpecMotion, rrOutput, renderW, renderH, displayW, displayH,
                             -jitterX, -jitterY, frameViewRotation, frameProjection);
                 }
@@ -1344,7 +1672,7 @@ public final class RtComposite {
                     && RtDlssSr.INSTANCE.ensureFeature(cmd.address(), renderW, renderH, displayW, displayH)) {
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "DLSS-SR evaluate");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
-                    upscalerDone = RtDlssSr.INSTANCE.evaluate(cmd.address(), output, gDepth, gMotion, rrOutput,
+                    upscalerDone = RtDlssSr.INSTANCE.evaluate(cmd.address(), upscaleSource, gDepth, gMotion, rrOutput,
                             renderW, renderH, displayW, displayH, -jitterX, -jitterY);
                 }
             }
@@ -1356,10 +1684,12 @@ public final class RtComposite {
                 VulkanCommandEncoder.memoryBarrier(cmd, stack);
                 try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "fallback upscale");
                      RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.upscale")) {
-                    blitUpscale(cmd, stack, output, rrOutput);
+                    blitUpscale(cmd, stack, upscaleSource, rrOutput);
                 }
             }
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // rrOutput visible to exposure histogram
+
+            RtImage sceneImage = rrOutput;
 
             // Auto-exposure meters rrOutput (the post-RR, denoised/converged image), not the raw
             // pre-RR trace: RR has no notion of exposure (DLSS-RR Integration Guide §3.7 — ignore
@@ -1370,7 +1700,7 @@ public final class RtComposite {
             // regardless of SPP, keeping exposure consistent.
             try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "exposure");
                  RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.exposure")) {
-                exposure.record(ctx, cmd, stack, rrOutput, gDepth, gAlbedo);
+                exposure.record(ctx, cmd, stack, sceneImage, gDepth, gAlbedo);
                 exposure.recordStateReadback(cmd, stack);
             }
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // exposure image visible to the display mapper
@@ -1380,15 +1710,27 @@ public final class RtComposite {
                 RtLookPackage.Bloom bloom = LOOK.bloom();
                 // The tent radius is in source texels, so it needs no resolution scaling: the pyramid's
                 // reach is set by its level count, and each level's texel already scales with the frame.
+                bloomPipeline.setImages(sceneImage.view, exposure.image().view, bloomLevels);
                 bloomPipeline.dispatch(cmd, bloomLevels,
                         bloom.thresholdSceneLinear(), bloom.softKneeFraction(), bloom.radius());
             }
 
             try (RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "map RT to display");
                  RtFrameStats.Scope ignoredStats = RtFrameStats.FRAME.stage("frame.displayMap")) {
+                RtLookPackage.Grade grade = LOOK.grade();
+                RtToneLut boundLookLut = lookLut;
+                displayPipeline.setImages(displayImage.view, sceneImage.view, exposure.image().view,
+                        hdrDisplayImage.view, sdrToneLut.view(), sdrToneLut.sampler(),
+                        hdrToneLut.view(), hdrToneLut.sampler(), boundLookLut.view(), boundLookLut.sampler(),
+                        bloomLevels[0].view, bloomPipeline.sampler());
                 displayPipeline.dispatch(cmd, displayW, displayH, CausticaConfig.Rt.Hdr.enabled(),
                         sdrToneLut.size, CausticaConfig.Rt.Tonemap.GAMMA.value(), loadedHdrLutNits,
-                        true, lookLut.size, LOOK.bloom().strength() / bloomLevels.length);
+                        true, lookLut.size, LOOK.bloom().strength() / bloomLevels.length,
+                        CausticaConfig.Rt.Grade.ENABLED.value(),
+                        CausticaConfig.Rt.Grade.CONTRAST.value(),
+                        CausticaConfig.Rt.Grade.SATURATION.value(),
+                        CausticaConfig.Rt.Grade.VIGNETTE.value(),
+                        grade.shadowTint(), grade.highlightTint());
             }
             hdrWrittenThisFrame = CausticaConfig.Rt.Hdr.enabled();
             VulkanCommandEncoder.memoryBarrier(cmd, stack); // display output visible to debug composite
@@ -1422,7 +1764,70 @@ public final class RtComposite {
         // Do not attach a merely reserved token: failed recording may never signal it. Once execute succeeds,
         // every owner in this frame's manifest is protected through the final overlay consumer.
         RtEntities.INSTANCE.markGraphicsUse(frameEntities, graphicsUse);
+        if (precipitation != null) {
+            precipitation.markGraphicsUse(graphicsUse);
+        }
+        if (lssLines != null) {
+            lssLines.markGraphicsUse(graphicsUse);
+        }
+        if (lssLightning != null) {
+            lssLightning.markGraphicsUse(graphicsUse);
+        }
         exposure.markStateReadbackUse(graphicsUse);
+    }
+
+    /**
+     * Lazily bring up the LSS precipitation pool and run one simulate/write/refit cycle. Returns an
+     * empty frame whenever the device/config gate is off or the weather intensity leaves nothing to
+     * draw; the pool only allocates its slots on the first frame that actually needs them.
+     */
+    private RtPrecipitation.Frame precipitationFrame(RtContext ctx, RtGpuExecutor.GraphicsUse graphicsUse,
+                                                     RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter,
+                                                     RtWeather weather, float storm, double camX, double camY,
+                                                     double camZ, int rbx, int rby, int rbz, float time,
+                                                     float dt) {
+        if (!RtPrecipitation.active()) {
+            return RtPrecipitation.Frame.EMPTY;
+        }
+        if (precipitation == null) {
+            precipitation = new RtPrecipitation();
+        }
+        return precipitation.update(ctx, graphicsUse, graphicsUseWaiter, weather, storm,
+                camX, camY, camZ, rbx, rby, rbz, time, dt);
+    }
+
+    /**
+     * Feed this frame's captured LSS thin-line segments (leads / fishing line, collected by
+     * RtEntities) to the lazily-created pool and run one write/refit cycle.
+     */
+    private RtLssLines.Frame lssLinesFrame(RtContext ctx, RtGpuExecutor.GraphicsUse graphicsUse,
+                                           RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter,
+                                           int rbx, int rby, int rbz) {
+        if (!RtLssLines.active()) {
+            return RtLssLines.Frame.EMPTY;
+        }
+        if (lssLines == null) {
+            lssLines = new RtLssLines();
+        }
+        return lssLines.update(ctx, graphicsUse, graphicsUseWaiter, RtEntities.INSTANCE.consumeLssLines(),
+                rbx, rby, rbz);
+    }
+
+    /**
+     * Feed this frame's captured lightning bolt anchors (collected by RtEntities) to the lazily-created
+     * emissive chain pool and run one generate/write/refit cycle.
+     */
+    private RtLssLightning.Frame lssBoltsFrame(RtContext ctx, RtGpuExecutor.GraphicsUse graphicsUse,
+                                               RtGpuExecutor.GraphicsUseWaiter graphicsUseWaiter,
+                                               int rbx, int rby, int rbz) {
+        if (!RtLssLightning.active()) {
+            return RtLssLightning.Frame.EMPTY;
+        }
+        if (lssLightning == null) {
+            lssLightning = new RtLssLightning();
+        }
+        return lssLightning.update(ctx, graphicsUse, graphicsUseWaiter, RtEntities.INSTANCE.consumeLssBolts(),
+                rbx, rby, rbz);
     }
 
     /**
@@ -1590,8 +1995,21 @@ public final class RtComposite {
         // Teardown runs after the device is idle (CLIENT_STOPPING waits), so the TLAS ring's slots are no
         // longer in flight and can be freed immediately.
         tlasRing.destroy();
+        if (precipitation != null) {
+            precipitation.destroy();
+            precipitation = null;
+        }
+        if (lssLines != null) {
+            lssLines.destroy();
+            lssLines = null;
+        }
+        if (lssLightning != null) {
+            lssLightning.destroy();
+            lssLightning = null;
+        }
         RtDlssRr.INSTANCE.destroy();
         RtDlssSr.INSTANCE.destroy();
+        NumosRuntime.INSTANCE.shutdown();
         if (displayImage != null) {
             displayImage.destroy();
             displayImage = null;
@@ -1681,6 +2099,17 @@ public final class RtComposite {
             worldPipeline.destroy();
             worldPipeline = null;
         }
+        if (cloudShadowMap != null) {
+            cloudShadowMap.destroy();
+            cloudShadowMap = null;
+        }
+        if (cloudShadowSampler != 0L) {
+            RtContext shadowCtx = RtContext.currentOrNull();
+            if (shadowCtx != null) {
+                VK10.vkDestroySampler(shadowCtx.vk(), cloudShadowSampler, null);
+            }
+            cloudShadowSampler = 0L;
+        }
         bindlessTextureCapacity = 0;
         materialBindingsReady = false;
         materialEpochTraceGate = false;
@@ -1721,6 +2150,27 @@ public final class RtComposite {
             }
         }
         return atlasSampler;
+    }
+
+    private long cloudShadowSampler(RtContext ctx) {
+        if (cloudShadowSampler == 0L) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkSamplerCreateInfo sci = VkSamplerCreateInfo.calloc(stack).sType$Default()
+                        .magFilter(VK10.VK_FILTER_LINEAR).minFilter(VK10.VK_FILTER_LINEAR)
+                        .mipmapMode(VK10.VK_SAMPLER_MIPMAP_MODE_NEAREST)
+                        .addressModeU(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                        .addressModeV(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                        .addressModeW(VK10.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+                        .minLod(0f).maxLod(0f);
+                LongBuffer p = stack.mallocLong(1);
+                if (VK10.vkCreateSampler(ctx.vk(), sci, null, p) != VK10.VK_SUCCESS) {
+                    throw new IllegalStateException("vkCreateSampler(cloud shadow) failed");
+                }
+                cloudShadowSampler = p.get(0);
+                RtDebugLabels.name(ctx, VK10.VK_OBJECT_TYPE_SAMPLER, cloudShadowSampler, "cloud shadow sampler");
+            }
+        }
+        return cloudShadowSampler;
     }
 
     private static long blockAlbedoAtlasView() {

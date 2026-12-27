@@ -1,5 +1,6 @@
 package dev.comfyfluffy.caustica.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -141,11 +142,29 @@ public abstract class GameRendererMixin {
 		}
 	}
 
+	// GUI window: before GuiRenderer renders, prepare the overlay and activate the GUI redirect so the
+	// vanilla GUI and mod HUDs that draw main-target passes (directly or via GameRenderer.mainRenderTarget)
+	// land in the overlay. Only the real main target is replaced (see RtUiOverlay.redirectMainTarget).
+	@Inject(method = "render()V",
+			at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/GuiRenderer;render()V",
+					shift = At.Shift.BEFORE))
+	private void caustica$beginGuiRedirect(CallbackInfo ci) {
+		if (RtUiOverlay.enabled()) {
+			RtUiOverlay.beginGuiRedirect(this.mainRenderTarget);
+		}
+	}
+
+	@ModifyReturnValue(method = "mainRenderTarget", at = @At("RETURN"))
+	private RenderTarget caustica$redirectMainTarget(RenderTarget original) {
+		return RtUiOverlay.redirectMainTarget(original);
+	}
+
 	// Composite the redirected UI overlay back over the world once the GUI has drawn into it.
 	@Inject(method = "render()V",
 			at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/GuiRenderer;render()V",
 					shift = At.Shift.AFTER))
 	private void caustica$compositeUiOverlay(CallbackInfo ci) {
+		RtUiOverlay.endGuiRedirect();
 		// DLSS-FG quality: snapshot the main target before the combined UI overlay composites back below.
 		// Hand/screen effects, world overlays and GUI are carried by the optional DLSSG UI resource.
 		RtComposite.INSTANCE.captureFgHudless(this.mainRenderTarget);

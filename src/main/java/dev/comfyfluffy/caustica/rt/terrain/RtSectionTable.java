@@ -2,11 +2,13 @@ package dev.comfyfluffy.caustica.rt.terrain;
 
 import dev.comfyfluffy.caustica.CausticaConfig;
 import dev.comfyfluffy.caustica.rt.RtContext;
+import dev.comfyfluffy.caustica.rt.RtGpuExecutor.TrackedGraphicsUse;
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 import dev.comfyfluffy.caustica.rt.terrain.RtSectionBuilder.PreparedSection;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
+import dev.comfyfluffy.caustica.rt.terrain.RtSectionBuilder.PreparedWind;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import org.lwjgl.system.MemoryUtil;
 
@@ -17,6 +19,12 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 /**
  * Mutable GPU section-table state owned by the render thread. This class centralizes the table buffer, slot
  * registry, and published static-instance list here while {@link RtTerrain} retains publication order.
+ *
+ * <p>A section can own up to two table slots and two TLAS instances: its static main geometry (solid, static
+ * cutout, translucent, water) and its wind-deformed cutout geometry, which lives in a separate updatable BLAS
+ * ring slot. Both slots carry the same {@code Section} record layout; the wind entry's triangle base is zero
+ * because its primitive/UV buffers start at the first wind triangle and the wind BLAS has only the cutout
+ * bucket populated.
  */
 final class RtSectionTable {
     private static final int SECTION_ENTRY_BYTES = 32;
@@ -41,12 +49,23 @@ final class RtSectionTable {
         int free = freeSlots.size();
         for (PreparedSection ps : prepared) {
             SectionGeom prev = resident.get(ps.key());
-            if (prev != null && prev.slot >= 0) {
-                needed = Math.max(needed, prev.slot + 1);
-            } else if (free > 0) {
-                free--;
-            } else {
-                needed++;
+            if (ps.blas() != null) {
+                if (prev != null && prev.slot >= 0) {
+                    needed = Math.max(needed, prev.slot + 1);
+                } else if (free > 0) {
+                    free--;
+                } else {
+                    needed++;
+                }
+            }
+            if (ps.wind() != null) {
+                if (prev != null && prev.windSlot >= 0) {
+                    needed = Math.max(needed, prev.windSlot + 1);
+                } else if (free > 0) {
+                    free--;
+                } else {
+                    needed++;
+                }
             }
         }
         return needed;
@@ -135,6 +154,45 @@ final class RtSectionTable {
         return slot;
     }
 
+    void releaseSlot(SectionGeom geom, boolean wind) {
+        int slot = wind ? geom.windSlot : geom.slot;
+        if (slot < 0) {
+            return;
+        }
+        slots.set(slot, null);
+        freeSlots.add(slot);
+        if (wind) {
+            geom.windSlot = -1;
+        } else {
+            geom.slot = -1;
+        }
+    }
+
+    void removeInstanceEntry(SectionGeom geom, int index, boolean wind) {
+        if (index < 0) {
+            return;
+        }
+        int lastIndex = instanceList.size() - 1;
+        if (index != lastIndex) {
+            RtAccel.Instance moved = instanceList.get(lastIndex);
+            instanceList.set(index, moved);
+            SectionGeom owner = slots.get(moved.customIndex());
+            if (owner != null) {
+                if (owner.slot == moved.customIndex()) {
+                    owner.instanceIndex = index;
+                } else {
+                    owner.windInstanceIndex = index;
+                }
+            }
+        }
+        instanceList.remove(lastIndex);
+        if (wind) {
+            geom.windInstanceIndex = -1;
+        } else {
+            geom.instanceIndex = -1;
+        }
+    }
+
     void removePublished(Long2ObjectOpenHashMap<SectionGeom> resident,
                          LongOpenHashSet published, SectionGeom geom) {
         SectionGeom current = resident.get(geom.key);
@@ -142,22 +200,10 @@ final class RtSectionTable {
             resident.remove(geom.key);
         }
         published.remove(geom.key);
-        if (geom.instanceIndex >= 0) {
-            int removeIndex = geom.instanceIndex;
-            int lastIndex = instanceList.size() - 1;
-            if (removeIndex != lastIndex) {
-                RtAccel.Instance moved = instanceList.get(lastIndex);
-                instanceList.set(removeIndex, moved);
-                slots.get(moved.customIndex()).instanceIndex = removeIndex;
-            }
-            instanceList.remove(lastIndex);
-            geom.instanceIndex = -1;
-        }
-        if (geom.slot >= 0) {
-            slots.set(geom.slot, null);
-            freeSlots.add(geom.slot);
-            geom.slot = -1;
-        }
+        removeInstanceEntry(geom, geom.windInstanceIndex, true);
+        removeInstanceEntry(geom, geom.instanceIndex, false);
+        releaseSlot(geom, true);
+        releaseSlot(geom, false);
     }
 
     void write(SectionGeom geom) {
@@ -169,6 +215,20 @@ final class RtSectionTable {
         MemoryUtil.memPutInt(base + 20, geom.triBase[1]);
         MemoryUtil.memPutInt(base + 24, geom.triBase[2]);
         MemoryUtil.memPutInt(base + 28, geom.triBase[3]);
+        markDirty(offset, SECTION_ENTRY_BYTES);
+    }
+
+    /** Wind primitive/UV buffers start at the first wind triangle, so every bucket base is zero. */
+    void writeWind(SectionGeom geom) {
+        PreparedWind wind = geom.wind;
+        long offset = (long) geom.windSlot * SECTION_ENTRY_BYTES;
+        long base = buffer.mapped + offset;
+        MemoryUtil.memPutLong(base, wind.material.deviceAddress);
+        MemoryUtil.memPutLong(base + 8, wind.uvs.deviceAddress);
+        MemoryUtil.memPutInt(base + 16, 0);
+        MemoryUtil.memPutInt(base + 20, 0);
+        MemoryUtil.memPutInt(base + 24, 0);
+        MemoryUtil.memPutInt(base + 28, 0);
         markDirty(offset, SECTION_ENTRY_BYTES);
     }
 
@@ -188,9 +248,43 @@ final class RtSectionTable {
     }
 
     RtAccel.Instance instanceFor(SectionGeom geom, int rbx, int rby, int rbz) {
-        float[] xform = {1, 0, 0, geom.sx - rbx, 0, 1, 0, geom.sy - rby,
+        return new RtAccel.Instance(transform(geom, rbx, rby, rbz), geom.blas.deviceAddress, geom.slot);
+    }
+
+    RtAccel.Instance windInstanceFor(SectionGeom geom, int rbx, int rby, int rbz) {
+        return new RtAccel.Instance(transform(geom, rbx, rby, rbz),
+                geom.windState.currentBlasAddress, geom.windSlot);
+    }
+
+    /** Rebuild an existing instance for a new rebase origin, keeping wind instances on their current ring BLAS. */
+    RtAccel.Instance rebaseInstance(RtAccel.Instance old, SectionGeom geom, int rbx, int rby, int rbz) {
+        if (geom.slot == old.customIndex()) {
+            return instanceFor(geom, rbx, rby, rbz);
+        }
+        return windInstanceFor(geom, rbx, rby, rbz);
+    }
+
+    private static float[] transform(SectionGeom geom, int rbx, int rby, int rbz) {
+        return new float[]{1, 0, 0, geom.sx - rbx, 0, 1, 0, geom.sy - rby,
                 0, 0, 1, geom.sz - rbz};
-        return new RtAccel.Instance(xform, geom.blas.deviceAddress, geom.slot);
+    }
+
+    /** Per-section wind ring runtime state: rotating BLAS/vertex slots and the last displaced pose flag. */
+    static final class WindState {
+        final TrackedGraphicsUse[] slotUse;
+        final float[] scratch;
+        int ringSlot;
+        long currentBlasAddress;
+        boolean displaced;
+
+        WindState(PreparedWind wind) {
+            slotUse = new TrackedGraphicsUse[wind.accels.length];
+            for (int i = 0; i < slotUse.length; i++) {
+                slotUse[i] = new TrackedGraphicsUse();
+            }
+            scratch = new float[wind.vertCount * 3];
+            currentBlasAddress = wind.accels[0].deviceAddress;
+        }
     }
 
     /** GPU residency for one section: shader attributes + compacted BLAS + world section origin. */
@@ -198,6 +292,7 @@ final class RtSectionTable {
         final long key;
         final RtBuffer uvs;
         final RtBuffer material;
+        /** Null for a wind-only section. */
         final RtAccel blas;
         final int[] triBase;
         final int sx;
@@ -205,11 +300,16 @@ final class RtSectionTable {
         final int sz;
         /** Packed section-local RIS light records (possibly empty); flattened at publish. */
         final float[] lights;
+        /** Wind-deformed cutout geometry; null when the section has none. */
+        final PreparedWind wind;
+        final WindState windState;
         int slot = -1;
         int instanceIndex = -1;
+        int windSlot = -1;
+        int windInstanceIndex = -1;
 
         SectionGeom(long key, RtBuffer uvs, RtBuffer material,
-                    RtAccel blas, int[] triBase, int sx, int sy, int sz, float[] lights) {
+                    RtAccel blas, int[] triBase, int sx, int sy, int sz, float[] lights, PreparedWind wind) {
             this.key = key;
             this.uvs = uvs;
             this.material = material;
@@ -219,12 +319,23 @@ final class RtSectionTable {
             this.sy = sy;
             this.sz = sz;
             this.lights = lights;
+            this.wind = wind;
+            this.windState = wind != null ? new WindState(wind) : null;
         }
 
         void destroy() {
-            blas.destroy();
-            material.destroy();
-            uvs.destroy();
+            if (blas != null) {
+                blas.destroy();
+            }
+            if (material != null) {
+                material.destroy();
+            }
+            if (uvs != null) {
+                uvs.destroy();
+            }
+            if (wind != null) {
+                wind.destroy();
+            }
         }
     }
 }

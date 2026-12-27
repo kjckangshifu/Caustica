@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "id": "default",
-  "packageVersion": 4,
+  "packageVersion": 5,
   "exposure": {
     "minEv": -15.0,
     "maxEv": -2.0,
@@ -11,10 +11,10 @@
     "resource": "lmt.bin"
   },
   "bloom": {
-    "strength": 0.02,
-    "thresholdSceneLinear": 2.0,
-    "softKneeFraction": 0.25,
-    "radius": 1.0,
+    "strength": 0.075,
+    "thresholdSceneLinear": 1.35,
+    "softKneeFraction": 0.4,
+    "radius": 1.35,
     "levels": 6
   },
   "lighting": {
@@ -33,5 +33,21 @@
     "moonDiscHalfAngleDegrees": 11.31,
     "groundAlbedo": 0.1,
     "horizonSoftenDegrees": 15.0
+  },
+  "grade": {
+    "contrast": 1.18,
+    "saturation": 1.16,
+    "shadowTint": [0.94, 1.0, 1.08],
+    "highlightTint": [1.08, 1.0, 0.92],
+    "vignette": 0.24
+  },
+  "atmosphere": {
+    "density": 0.0022,
+    "scaleHeight": 48.0,
+    "albedo": [0.94, 0.97, 1.0],
+    "anisotropy": 0.78,
+    "sunScatter": 0.45,
+    "skyScatter": 0.65,
+    "shaftVisibility": 0.85
   }
 }

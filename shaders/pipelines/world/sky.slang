@@ -557,3 +557,12 @@ public CelestialLight dominantCelestialLight(SkyState s, Sampler2D transmittance
     }
     return light;
 }
+
+/** Atmosphere in-scatter for a world direction: both bodies' slices of this frame's sky-view LUT. */
+public float3 skyDomeRadiance(float3 dir, SkyState state, Sampler2D viewLut) {
+    float2 sunUv = skyViewLutUv(state.viewerRadiusKm, dir.y,
+            lightViewCosine(dir, state.sunDir), SKY_VIEW_BODY_SUN);
+    float2 moonUv = skyViewLutUv(state.viewerRadiusKm, dir.y,
+            lightViewCosine(dir, state.moonDir), SKY_VIEW_BODY_MOON);
+    return viewLut.SampleLevel(sunUv, 0.0).rgb + viewLut.SampleLevel(moonUv, 0.0).rgb;
+}

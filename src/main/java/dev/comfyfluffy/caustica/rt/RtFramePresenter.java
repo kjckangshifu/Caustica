@@ -65,6 +65,11 @@ public final class RtFramePresenter {
     private long[] pendingPresentSem = new long[0];
     private int pendingCount;
 
+    // Last screen/world seen at present time, for dropping DLSS-FG history across UI/menu transitions.
+    private Object trackedScreen;
+    private Object trackedLevel;
+    private boolean discontinuityTracked;
+
     // Present-rate diagnostics: real vs generated vkQueuePresentKHR calls per second, independent of MC's own
     // fps counter (which only counts rendered/simulated frames, not our extra presents).
     private long logWindowStartNs;
@@ -81,10 +86,35 @@ public final class RtFramePresenter {
     public record PresentRate(double presentedFps, double renderedFps, double generatedFps) {
     }
 
-    /** Whether FG extra-present should run this frame (enabled, available, in a world). */
+    /**
+     * Whether FG extra-present should run this frame (enabled, available, in a world, no menu/screen open).
+     * While any Screen is open, frames are presented as rendered: interpolating across abrupt menu/UI changes
+     * adds latency and ghosting, and UIR cannot reconstruct a screen that did not exist in the previous frame.
+     */
     public boolean isActive() {
+        Minecraft minecraft = Minecraft.getInstance();
         return !failed && RtDlssFg.enabled() && RtDlssFg.INSTANCE.isAvailable()
-                && Minecraft.getInstance().level != null;
+                && minecraft.level != null && minecraft.gui.screen() == null;
+    }
+
+    /**
+     * Drop FG history when the screen or world changes. Runs at present time (every frame, even while menus
+     * suppress generated frames), so closing a screen or loading another world starts the next generated frame
+     * from a reset pair rather than interpolating old UI/world history.
+     */
+    private void trackDiscontinuity() {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (!discontinuityTracked) {
+            trackedScreen = minecraft.gui.screen();
+            trackedLevel = minecraft.level;
+            discontinuityTracked = true;
+            return;
+        }
+        if (minecraft.gui.screen() != trackedScreen || minecraft.level != trackedLevel) {
+            trackedScreen = minecraft.gui.screen();
+            trackedLevel = minecraft.level;
+            RtComposite.INSTANCE.requestFgReset();
+        }
     }
 
     /**
@@ -177,6 +207,7 @@ public final class RtFramePresenter {
      * frame, giving generated-then-real order).
      */
     public void flushPendingPresents(VkDevice device, long swapchain, VkQueue presentQueue) {
+        trackDiscontinuity();
         int presentedThisFrame = 0;
         if (!failed && pendingCount != 0) {
             try (MemoryStack stack = MemoryStack.stackPush()) {

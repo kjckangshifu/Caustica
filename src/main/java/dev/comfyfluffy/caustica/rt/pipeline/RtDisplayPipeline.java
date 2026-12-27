@@ -25,6 +25,7 @@ import java.nio.LongBuffer;
 
 import dev.comfyfluffy.caustica.rt.RtContext;
 import dev.comfyfluffy.caustica.rt.RtDebugLabels;
+import dev.comfyfluffy.caustica.rt.RtLookPackage;
 import dev.comfyfluffy.caustica.rt.gen.DisplayPushData;
 
 import static dev.comfyfluffy.caustica.rt.RtContext.check;
@@ -204,13 +205,19 @@ public final class RtDisplayPipeline {
      */
     public void dispatch(VkCommandBuffer cmd, int width, int height, boolean hdrEnabled, int lutSize,
                          float gamma, float hdrPeakNits, boolean lookEnabled, int lookLutSize,
-                         float bloomStrength) {
+                         float bloomStrength, boolean gradeEnabled, float gradeContrast,
+                         float gradeSaturation, float gradeVignette,
+                         RtLookPackage.Color3 shadowTint, RtLookPackage.Color3 highlightTint) {
         try (MemoryStack stack = MemoryStack.stackPush(); RtDebugLabels.Scope ignored = RtDebugLabels.scope(ctx, cmd, "display compute")) {
             VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             VK10.vkCmdBindDescriptorSets(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, stack.longs(descriptorSet), null);
             ByteBuffer push = stack.malloc(DisplayPushData.BYTE_SIZE);
             new DisplayPushData(hdrEnabled ? 1 : 0, (float) lutSize, gamma, hdrPeakNits,
-                    lookEnabled ? 1 : 0, (float) lookLutSize, bloomStrength).write(push);
+                    lookEnabled ? 1 : 0, (float) lookLutSize, bloomStrength,
+                    gradeEnabled ? 1 : 0, gradeContrast, gradeSaturation, gradeVignette,
+                    new DisplayPushData.Float3(shadowTint.r(), shadowTint.g(), shadowTint.b()),
+                    new DisplayPushData.Float3(highlightTint.r(), highlightTint.g(), highlightTint.b()))
+                    .write(push);
             VK10.vkCmdPushConstants(cmd, pipelineLayout, VK10.VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
             VK10.vkCmdDispatch(cmd, (width + 15) / 16, (height + 15) / 16, 1);
         }

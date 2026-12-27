@@ -45,8 +45,24 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.block.BambooStalkBlock;
+import net.minecraft.world.level.block.BigDripleafBlock;
+import net.minecraft.world.level.block.BigDripleafStemBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.CaveVinesBlock;
+import net.minecraft.world.level.block.CaveVinesPlantBlock;
+import net.minecraft.world.level.block.GrowingPlantBlock;
+import net.minecraft.world.level.block.HangingMossBlock;
+import net.minecraft.world.level.block.HangingRootsBlock;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.MossyCarpetBlock;
+import net.minecraft.world.level.block.MushroomBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SugarCaneBlock;
+import net.minecraft.world.level.block.VegetationBlock;
+import net.minecraft.world.level.block.VineBlock;
+import net.minecraft.world.level.block.WeepingVinesBlock;
+import net.minecraft.world.level.block.WeepingVinesPlantBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
@@ -125,6 +141,63 @@ final class RtTerrainMesher {
 
     private static final float[] EMPTY_LIGHTS = new float[0];
 
+    /** TerrainPrim.flags wind membership (mirrors world_common.slang TERRAIN_PRIM_WIND_*). */
+    private static final int PRIM_WIND_PLANT = 2;
+    private static final int PRIM_WIND_LEAF = 4;
+    private static final int PRIM_WIND_HANGING = 8;
+
+    /**
+     * Wind class of a cutout quad's block: leaves rustle, other vegetation bends from its root, and
+     * hanging plants root at the top of their chain. Only non-SOLID, non-translucent layers are eligible;
+     * wind quads are emitted into the section's separate updatable wind geometry so vertices can bend.
+     * Twisting vines and kelp grow upward from the bottom even though they share the growing-plant base
+     * class with cave and weeping vines, which hang from their top. Huge mushroom blocks share the
+     * vegetation base class but are rigid structures, so they are excluded.
+     */
+    private static int windFlags(BlockState state, boolean cutout, boolean translucent) {
+        if (!cutout || translucent || state == null) {
+            return 0;
+        }
+        Block block = state.getBlock();
+        if (block instanceof LeavesBlock) {
+            return PRIM_WIND_LEAF;
+        }
+        if (block instanceof HangingRootsBlock || block instanceof HangingMossBlock
+                || block instanceof VineBlock || block instanceof CaveVinesBlock
+                || block instanceof CaveVinesPlantBlock || block instanceof WeepingVinesBlock
+                || block instanceof WeepingVinesPlantBlock) {
+            return PRIM_WIND_PLANT | PRIM_WIND_HANGING;
+        }
+        if (block instanceof VegetationBlock && !(block instanceof MushroomBlock)) {
+            return PRIM_WIND_PLANT;
+        }
+        if (block instanceof GrowingPlantBlock || block instanceof SugarCaneBlock
+                || block instanceof BambooStalkBlock || block instanceof BigDripleafBlock
+                || block instanceof BigDripleafStemBlock || block instanceof MossyCarpetBlock) {
+            return PRIM_WIND_PLANT;
+        }
+        return 0;
+    }
+
+    /** True when {@code neighbor} continues the same rooted plant chain as {@code state}. */
+    private static boolean sameWindPlant(BlockState state, BlockState neighbor, int flags) {
+        if (neighbor == null || windFlags(neighbor, true, false) != flags) {
+            return false;
+        }
+        Block a = state.getBlock();
+        Block b = neighbor.getBlock();
+        if (a == b) {
+            return true;
+        }
+        if (a instanceof GrowingPlantBlock && b instanceof GrowingPlantBlock) {
+            return true;
+        }
+        // Big dripleaf: the stem block and the leaf head are distinct classes of one plant — chain them
+        // so the stem bends from its root instead of standing rigid under a swaying head.
+        return (a instanceof BigDripleafStemBlock || a instanceof BigDripleafBlock)
+                && (b instanceof BigDripleafStemBlock || b instanceof BigDripleafBlock);
+    }
+
     private static void collectLights(FloatArrayList out, Geom geom,
                                       RtMaterialRegistry.Snapshot materials, float minFillRatio) {
         if (geom != null && !geom.idx.isEmpty()) {
@@ -178,7 +251,17 @@ final class RtTerrainMesher {
             vertBase += vertSize / 3;
             triAcc += bucketTris[b];
         }
-        return new PackedSection(positions, indices, uvs, material, bucketTris, triBase, lights);
+        PackedWind wind = null;
+        Geom wg = mesh.windOrEmpty();
+        if (!wg.idx.isEmpty()) {
+            int[] windBucketTris = new int[RtAccel.TERRAIN_BUCKETS];
+            windBucketTris[RtAccel.BUCKET_CUTOUT] = wg.triCount();
+            wind = new PackedWind(wg.verts.toFloatArray(), wg.idx.toIntArray(),
+                    wg.cornerUv.toFloatArray(), wg.prim.toFloatArray(),
+                    windBucketTris, wg.windFlags.toIntArray(),
+                    wg.windSlope.toFloatArray(), wg.windIntercept.toFloatArray());
+        }
+        return new PackedSection(positions, indices, uvs, material, bucketTris, triBase, lights, wind);
     }
 
     private static void tessellate(BlockAndTintGetter region, BlockStateModelSet modelSet,
@@ -188,6 +271,9 @@ final class RtTerrainMesher {
         int sox = scx << 4, soy = scy << 4, soz = scz << 4;
         capture.cur = mesh;
         capture.view = region;
+        // The snapshot covers the section and its one-section neighbours in every direction.
+        capture.minWindScanY = (scy - 1) << 4;
+        capture.maxWindScanY = ((scy + 2) << 4) - 1;
         fluidCapture.cur = mesh;
         for (int lx = 0; lx < 16; lx++) {
             for (int ly = 0; ly < 16; ly++) {
@@ -239,7 +325,14 @@ final class RtTerrainMesher {
     /** Worker-packed terrain payload; native preparation allocates buffers and bulk-copies these arrays.
      *  {@code lights} = packed section-local RIS light records (possibly empty), CPU-side only. */
     record PackedSection(float[] positions, int[] indices, float[] uvs, float[] material,
-                         int[] bucketTris, int[] triBase, float[] lights) {
+                         int[] bucketTris, int[] triBase, float[] lights, PackedWind wind) {
+    }
+
+    /** Separately packed wind-swayed cutout geometry for the section's updatable wind BLAS. All quads sit
+     *  in the cutout bucket; {@code vertexFlags} and the root-height span coefficients parallel the
+     *  vertices. Span coefficients are zero for leaves, which weight from fractional block height. */
+    record PackedWind(float[] positions, int[] indices, float[] uvs, float[] material,
+                      int[] bucketTris, int[] vertexFlags, float[] vertexSlope, float[] vertexIntercept) {
     }
 
 
@@ -257,12 +350,15 @@ final class RtTerrainMesher {
         private static final int CUTOUT_TRI_CAP = 256;
         private static final int TRANSLUCENT_TRI_CAP = 64;
         private static final int WATER_TRI_CAP = 128;
-        // One bucket per fixed RtAccel terrain geometry: solid, cutout, translucent, water.
+        private static final int WIND_TRI_CAP = 96;
+        // One bucket per fixed RtAccel terrain geometry: solid, cutout, translucent, water. Wind quads
+        // are split into their own bucket so they can live in a separate updatable BLAS.
         private static final Geom EMPTY_GEOM = new Geom(0);
         Geom opaque;
         Geom cutout;
         Geom translucent;
         Geom water;
+        Geom wind;
         private final Geom[] buckets = new Geom[RtAccel.TERRAIN_BUCKETS];
 
         Geom[] buckets() {
@@ -293,6 +389,14 @@ final class RtTerrainMesher {
             return water != null ? water : (water = new Geom(WATER_TRI_CAP));
         }
 
+        Geom wind() {
+            return wind != null ? wind : (wind = new Geom(WIND_TRI_CAP));
+        }
+
+        Geom windOrEmpty() {
+            return geomOrEmpty(wind);
+        }
+
         private static Geom geomOrEmpty(Geom geom) {
             return geom != null ? geom : EMPTY_GEOM;
         }
@@ -301,7 +405,8 @@ final class RtTerrainMesher {
             return (opaque == null || opaque.idx.isEmpty())
                     && (cutout == null || cutout.idx.isEmpty())
                     && (translucent == null || translucent.idx.isEmpty())
-                    && (water == null || water.idx.isEmpty());
+                    && (water == null || water.idx.isEmpty())
+                    && (wind == null || wind.idx.isEmpty());
         }
 
         /** Empty the buckets keeping their backing arrays — the mesh is reused across jobs per worker thread. */
@@ -310,6 +415,7 @@ final class RtTerrainMesher {
             resetGeom(cutout);
             resetGeom(translucent);
             resetGeom(water);
+            resetGeom(wind);
         }
 
         private static void resetGeom(Geom geom) {
@@ -329,6 +435,11 @@ final class RtTerrainMesher {
         final FloatArrayList cornerUv;
         // 12 lanes/triangle: normal float4, tint float4, then TerrainPrim's uint material metadata.
         final FloatArrayList prim;
+        // Per-vertex wind flags for the separate wind bucket and the root-height span coefficients
+        // (h = clamp(slope * worldY + intercept, 0, 1); zero slope means fractional-block leaf weighting).
+        final IntArrayList windFlags;
+        final FloatArrayList windSlope;
+        final FloatArrayList windIntercept;
         // One sprite per triangle for opacity micromap classification.
         final SpriteList ommSprites;
 
@@ -339,6 +450,9 @@ final class RtTerrainMesher {
             idx = new IntArrayList(cap * 3);
             cornerUv = new FloatArrayList(cap * 6);
             prim = new FloatArrayList(cap * 12);
+            windFlags = new IntArrayList(quadCapacity * 4);
+            windSlope = new FloatArrayList(quadCapacity * 4);
+            windIntercept = new FloatArrayList(quadCapacity * 4);
             ommSprites = new SpriteList(cap);
         }
 
@@ -351,6 +465,9 @@ final class RtTerrainMesher {
             idx.clear();
             cornerUv.clear();
             prim.clear();
+            windFlags.clear();
+            windSlope.clear();
+            windIntercept.clear();
             ommSprites.clear();
         }
     }
@@ -405,6 +522,8 @@ final class RtTerrainMesher {
         BlockState state;
         BlockPos pos;
         float originX, originY, originZ;
+        int minWindScanY;
+        int maxWindScanY;
         private final BlockPos.MutableBlockPos cullPos = new BlockPos.MutableBlockPos();
         private final java.util.function.Predicate<Direction> cullTest = this::isCulled;
 
@@ -442,6 +561,36 @@ final class RtTerrainMesher {
             ChunkSectionLayer layer = quad.chunkLayer();
             q.cutout = layer != ChunkSectionLayer.SOLID;
             q.translucent = layer == ChunkSectionLayer.TRANSLUCENT;
+            q.wind = windFlags(state, q.cutout, q.translucent);
+            q.windA = 0f;
+            q.windB = 0f;
+            if (q.wind != 0 && (q.wind & PRIM_WIND_LEAF) == 0) {
+                // Root the whole vertical plant chain at its physical base (or ceiling for hanging
+                // chains), so every block along a tall plant shares one continuous bend weight.
+                int bx = pos.getX();
+                int by = pos.getY();
+                int bz = pos.getZ();
+                int top = by;
+                int bottom = by;
+                while (top < maxWindScanY
+                        && sameWindPlant(state, view.getBlockState(cullPos.set(bx, top + 1, bz)), q.wind)) {
+                    top++;
+                }
+                while (bottom > minWindScanY
+                        && sameWindPlant(state, view.getBlockState(cullPos.set(bx, bottom - 1, bz)), q.wind)) {
+                    bottom--;
+                }
+                float spanTop = top + 1;
+                float spanBottom = bottom;
+                float height = Math.max(1f, spanTop - spanBottom);
+                if ((q.wind & PRIM_WIND_HANGING) != 0) {
+                    q.windA = -1f / height;
+                    q.windB = spanTop / height;
+                } else {
+                    q.windA = 1f / height;
+                    q.windB = -spanBottom / height;
+                }
+            }
 
             // Fabric colors are authored albedo. Continuity uses them for already-resolved overlay tint;
             // ordinary biome-tinted quads retain tintIndex and are multiplied by the world tint below.
@@ -598,12 +747,18 @@ final class RtTerrainMesher {
             if (q.translucent) {
                 offset(q, -TRANSLUCENT_INSET);
             }
-            Geom g = q.translucent ? cur.translucent() : (q.cutout ? cur.cutout() : cur.opaque());
+            Geom g = q.wind != 0 ? cur.wind()
+                    : (q.translucent ? cur.translucent() : (q.cutout ? cur.cutout() : cur.opaque()));
             int base = g.verts.size() / 3;
             for (int k = 0; k < 4; k++) {
                 g.verts.add(q.x[k]);
                 g.verts.add(q.y[k]);
                 g.verts.add(q.z[k]);
+                if (q.wind != 0) {
+                    g.windFlags.add(q.wind);
+                    g.windSlope.add(q.windA);
+                    g.windIntercept.add(q.windB);
+                }
             }
             IntArrayList idx = g.idx;
             idx.add(base);
@@ -628,10 +783,13 @@ final class RtTerrainMesher {
                 prim.add(q.tb);
                 prim.add(0f);
                 prim.add(Float.intBitsToFloat(q.materialId)); // TerrainPrim.materialId uint bits
-                prim.add(0f); // flags
-                prim.add(0f); // aux0
-                prim.add(0f); // aux1
-                g.ommSprites.add(q.sprite);
+                prim.add(Float.intBitsToFloat(q.wind)); // flags
+                // Wind root-height span (shader reads these as float bits via asfloat): h = slope*worldY+intercept.
+                prim.add(q.wind != 0 ? q.windA : 0f); // aux0
+                prim.add(q.wind != 0 ? q.windB : 0f); // aux1
+                // Wind quads live in their own updatable BLAS without an opacity micromap; main cutout
+                // geometry keeps its baked micromap.
+                g.ommSprites.add(q.wind != 0 ? null : q.sprite);
             }
         }
     }
@@ -644,7 +802,9 @@ final class RtTerrainMesher {
         boolean cutout; // non-SOLID render layer (alpha-tested) — also an overlay candidate
         boolean translucent; // TRANSLUCENT layer (stained glass / ice): colored-transmission dielectric
         boolean tinted; // tintIndex >= 0 — the tinted member of a base+overlay pair
+        int wind; // TerrainPrim.flags wind bits: 0 static, PRIM_WIND_PLANT bending, PRIM_WIND_LEAF rustle
         float tr, tg, tb, emission;
+        float windA, windB; // root-height span coefficients (world Y -> 0 at root, 1 at free tip)
         int materialId;
         TextureAtlasSprite sprite;
     }

@@ -5,6 +5,7 @@
 /buildSrc/build/
 native/ngx_shim/build/
 native/ngx_shim/build-cmake/
+native/numos_shim/build-cmake/
 run/
 out/
 *.log

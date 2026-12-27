@@ -77,6 +77,14 @@ public struct DisplayPush {
     // SUM of every band, so RtComposite folds the 1/levelCount normalisation into this value: the authored
     // look-package strength then means the same thing whichever level count the resolution supports.
     public float bloomStrength;
+    // Photographic grade on the exposed scene-linear image before the scene-referred look. Neutral values
+    // (contrast 1, saturation 1, unit tints, vignette 0) pass the image through unchanged.
+    public int gradeEnabled;        // 0 = skip grade and vignette
+    public float gradeContrast;     // power-curve contrast around 18% grey
+    public float gradeSaturation;   // 1 = neutral
+    public float gradeVignette;     // 0..1 corner darkening
+    public float3 gradeShadowTint;  // multiplicative shadow tint (1,1,1 = neutral)
+    public float3 gradeHighlightTint;
 };
 
 public struct BloomPush {

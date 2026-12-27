@@ -1,12 +1,15 @@
 package dev.comfyfluffy.caustica.mixin;
 
 import dev.comfyfluffy.caustica.CausticaConfig;
-import dev.comfyfluffy.caustica.client.RtVideoOptions;
+import dev.comfyfluffy.caustica.client.CausticaOptionsScreen;
 import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.OptionsList;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
 import net.minecraft.network.chat.Component;
 import org.spongepowered.asm.mixin.Mixin;
@@ -68,8 +71,11 @@ public abstract class VideoSettingsScreenMixin {
             return;
         }
         list.addHeader(CAUSTICA$RT_HEADER);
-        list.addSmall(RtVideoOptions.runtimeOptions());
-        RtVideoOptions.refreshFrameGenerationControls(list);
+        Minecraft minecraft = Minecraft.getInstance();
+        list.addBig(Button.builder(Component.translatable("caustica.options.rt.open"), button -> {
+            Screen current = (Screen) (Object) this;
+            minecraft.gui.setScreen(new CausticaOptionsScreen(current, minecraft.options, CausticaOptionsScreen.TAB_IMAGE));
+        }).build());
     }
 
     @Inject(method = "removed", at = @At("TAIL"))

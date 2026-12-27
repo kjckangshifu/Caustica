@@ -9,6 +9,7 @@
 import world_common;
 import math;
 import bindings;
+import wind;
 
 void payloadSetPacked(inout Payload payload, uint material, float roughness, float metalness,
         float emission, float sss, float ior, float transmission, uint emissionSource) {
@@ -216,6 +217,72 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     float2 attribs = attr.barycentrics;
     uint rayCone = payload.rayCone;
 
+#ifdef CAUSTICA_ENABLE_LSS
+    // Hardware LSS primitives (VK_NV_ray_tracing_linear_swept_spheres), identity transforms, so the
+    // LSS positions are already world (rebased) space. Same packed-material flow as the billboard
+    // particles: a diffuse receiver with no specular. Three kinds share the branch, keyed off the
+    // instance custom index (no geometry-table entry backs any of them, nothing here reads the
+    // table): precipitation (rain thin capsules, snow zero-length spheres), the fishing line
+    // (LSS_LINE_BIT), and lightning (LSS_LIGHTNING_BIT — strongly emissive, and its instance is
+    // visible to secondary rays, so GI/specular bounces that strike it gather the emission and the
+    // bolt lights the scene through the ordinary path-tracing loop).
+    if (IsLssHit()) {
+        float2x4 lss = GetLssPositionsAndRadii();
+        float3 v0 = lss[0].xyz;
+        float3 v1 = lss[1].xyz;
+        float3 hp = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+        float3 axis = v1 - v0;
+        float axisLen2 = dot(axis, axis);
+        // Capsule: normal from the nearest point on the axis segment; zero-length: radial from the
+        // center. Face the normal toward the viewer like every other particle path.
+        float3 n;
+        if (axisLen2 > 1.0e-12) {
+            float t = clamp(dot(hp - v0, axis) / axisLen2, 0.0, 1.0);
+            n = normalize(hp - (v0 + axis * t));
+        } else {
+            n = normalize(hp - v0);
+        }
+        if (dot(n, WorldRayDirection()) > 0.0) {
+            n = -n;
+        }
+        // Fixed sRGB tints (no texture): lightning is white-hot, the fishing line near-white, rain a
+        // translucent blue-grey streak, snow white.
+        float3 albedo709;
+        float emission = 0.0;
+        uint material = MATERIAL_PARTICLE;
+        uint emissionSource = EMISSION_SOURCE_NONE;
+        if ((InstanceID() & LSS_LIGHTNING_BIT) != 0u) {
+            // Opaque packed material, NOT the particle one: the particle continuation path shades a
+            // pure diffuse receiver and never gathers emission, while the opaque path adds
+            // throughput * albedo * emission on the hit — that is what makes the bolt white-hot and
+            // lets bounces that strike it carry light into the scene.
+            material = MATERIAL_OPAQUE;
+            albedo709 = float3(1.0, 1.0, 1.0);
+            // A fixed emission cannot read as glowing around the clock: daylight radiance on lit
+            // surfaces is orders of magnitude above night levels, so the bolt scales with the sun's
+            // top-of-atmosphere illuminance (skyLook0.x, ~120000 lux at noon, ~0 at night) on top of
+            // the night baseline. Peak stays under the fp16 payload cap (~65504).
+            ConstPtr<WorldPush> boltWorld = ConstPtr<WorldPush>(pc.worldPushAddr);
+            float dayFactor = saturate(boltWorld[0].skyLook0.x * (1.0 / 120000.0));
+            emission = 120.0 + dayFactor * 45000.0;
+            emissionSource = EMISSION_SOURCE_UNIFORM;
+        } else if ((InstanceID() & LSS_LINE_BIT) != 0u) {
+            albedo709 = float3(0.88, 0.88, 0.86);
+        } else {
+            albedo709 = axisLen2 > 1.0e-12 ? float3(0.62, 0.68, 0.80) : float3(0.93, 0.95, 0.99);
+        }
+        packAlbedo(payload, bt709ToAcesCg(srgbToLinear(albedo709)));
+        packNormal(payload, n);
+        payload.hitT = RayTCurrent();
+        // No per-primitive previous position is tracked for continuously respawning drops; a neutral
+        // motion vector keeps reprojection stable (streak aliasing is dithered by the any-hit).
+        payload.motionPrev = half3(0.0h, 0.0h, 0.0h);
+        payload.f0 = half3(0.0h, 0.0h, 0.0h);
+        payloadSetPacked(payload, material, 1.0, 0.0, emission, 0.0, 1.0, 0.0, emissionSource);
+        return;
+    }
+#endif
+
     // Particle billboard: same geom-table/UV/bindless-atlas path as entities. Albedo is atlas texel *
     // per-particle colour; raygen treats material 2 as a primary-visible diffuse receiver with no
     // emission or specular response. Reached only by the primary ray (instance mask 0x02). Cutout: rahit.
@@ -327,6 +394,7 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
         payloadSetPacked(payload, material, surface.roughness, surface.metalness,
                 emission, sss, header.params.z, header.params.w,
                 materialEmissionSource(header, emission));
+        payload.flags |= PAYLOAD_ENTITY;
         payloadSetDielectric(payload, material, entering);
         return;
     }
@@ -373,6 +441,36 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
         n = -n;
     }
 
+    // Vegetation wind (wind.slang): wind-flagged quads are deformed as real vertices in their section's
+    // updatable wind BLAS, so the geometric normal, silhouette and texture already follow the bend. Here
+    // only the shading normal tilts with the same field (moving highlights on leaves) and the surface
+    // motion vector reports the current-minus-previous displacement for temporal denoising.
+    float2 sampleUv = uv;
+    float3 windTilt = float3(0.0, 0.0, 0.0);
+    float3 windMotion = float3(0.0, 0.0, 0.0);
+    if ((pr.flags & TERRAIN_PRIM_WIND_MASK) != 0u && materialHeader.model == MATERIAL_OPAQUE) {
+        ConstPtr<WorldPush> windWorld = ConstPtr<WorldPush>(pc.worldPushAddr);
+        float4 windParams = windWorld[0].windParams;
+        if (windParams.y > 0.0) {
+            float3 windPos = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+            float windFade = windDistanceFade(windPos, windWorld[0].camOffset);
+            if (windFade > 0.0) {
+                // windParams.w carries the terrain rebase blockY so the root-height span evaluates in
+                // the same world-Y space the mesher baked from the plant chain.
+                float windRoot = windRootHeight(windPos.y + windParams.w, frac(windPos.y),
+                        pr.flags, pr.aux0, pr.aux1);
+                float3 windDelta = windDisplace(windPos, windRoot, pr.flags, windParams,
+                        windWorld[0].waterAnchor.xy, windTilt);
+                windTilt *= windFade;
+                float3 windPrevTilt;
+                float3 windPrev = windDisplace(windPos, windRoot, pr.flags,
+                        float4(windWorld[0].waterAnchor.z, windParams.y, windParams.z, windParams.w),
+                        windWorld[0].waterAnchor.xy, windPrevTilt);
+                windMotion = (windDelta - windPrev) * windFade;
+            }
+        }
+    }
+
     // Stained glass / ice: a thin colored filter resolved in raygen
     // (material 3). albedo carries the transmission tint = texel rgb mixed toward white by (1 − opacity),
     // so a more opaque texel tints transmitted light more strongly.
@@ -406,11 +504,11 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     // shades the surface as a clear dielectric and only needs the tint to derive the per-channel
     // Beer–Lambert absorption. Opaque terrain uses textured albedo.
     float3 tint709 = srgbToLinear(tint);
-    float3 albedo709 = srgbToLinear(blockAlbedoAtlas.SampleLevel(uv, blockLod).rgb) * tint709;
+    float3 albedo709 = srgbToLinear(blockAlbedoAtlas.SampleLevel(sampleUv, blockLod).rgb) * tint709;
     packAlbedo(payload, bt709ToAcesCg(
             materialHeader.model == MATERIAL_WATER ? tint709 : albedo709));
     payload.hitT = RayTCurrent();
-    payload.motionPrev = half3(0.0h, 0.0h, 0.0h); // static terrain: camera-only motion vector
+    payload.motionPrev = half3(windMotion); // foliage sway motion; zero (camera-only) on static terrain
     uint material = materialHeader.model == MATERIAL_WATER ? MATERIAL_WATER : MATERIAL_OPAQUE;
 
     // normal.w packs the 0..1 block-light level plus a +2 offset flag for non-SOLID (cutout /
@@ -418,10 +516,19 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     float ew = pr.normal.w;
     bool nonSolid = ew >= 1.5;
     float emission = nonSolid ? ew - 2.0 : ew; // heuristic emission source (block light level)
-    Surface surface = evaluateMaterial(materialHeader, uv, blockLod, unpackAlbedo(payload), n,
+    Surface surface = evaluateMaterial(materialHeader, sampleUv, blockLod, unpackAlbedo(payload), n,
             tp0, tp1, tp2, uv0, uv1, uv2, vdir,
             materialHeader.params.x, materialHeader.params.y, emission, nonSolid);
     n = surface.normal;
+    // Apply the foliage normal tilt after the normal map, keeping the result in the viewer's
+    // hemisphere (the same horizon guard perturbNormal uses).
+    if (windTilt.x != 0.0 || windTilt.y != 0.0 || windTilt.z != 0.0) {
+        n = normalize(n + windTilt);
+        float windNoV = dot(n, vdir);
+        if (windNoV < 0.05) {
+            n = normalize(n + vdir * (0.05 - windNoV));
+        }
+    }
     packAlbedo(payload, unpackAlbedo(payload) * surface.ao);
     // Block-breaking overlay: opaque/cutout terrain (water skips — fluids aren't breakable). Evaluate
     // it after normal mapping so decal projection uses the final shading orientation.
@@ -435,6 +542,9 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     payloadSetPacked(payload, material, surface.roughness, surface.metalness,
             surface.emission, surface.sss, materialHeader.params.z, materialHeader.params.w,
             materialEmissionSource(materialHeader, surface.emission));
+    if (nonSolid || (pr.flags & TERRAIN_PRIM_WIND_MASK) != 0u) {
+        payload.flags |= PAYLOAD_FOLIAGE;
+    }
     payloadSetDielectric(payload, material, entering);
     // RIS emitter-NEE membership: raygen gates this emitter's direct-hit emission term (RIS covers it).
     if ((pr.flags & TERRAIN_PRIM_IN_LIGHT_BUFFER) != 0u) {

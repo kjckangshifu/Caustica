@@ -42,7 +42,6 @@ final class RtLightCollector {
 
     /** {@code TerrainPrim.flags} bit 0: this emissive quad is in the light buffer (NEE membership). */
     static final int PRIM_FLAG_IN_LIGHT_BUFFER = 1;
-
     /** Block-light levels below this are non-emissive (smallest real level is 1/15). */
     private static final float EMISSION_EPS = 0.5f / 255f;
 
@@ -264,8 +263,10 @@ final class RtLightCollector {
                     packHalf2(uvHvU, uvHvV),
                     leR, leG, leB, packHalf2(uvCu, uvCv));
 
-            p[pb + PRIM_FLAGS_LANE] = Float.intBitsToFloat(PRIM_FLAG_IN_LIGHT_BUFFER);
-            p[pb + PRIM_FLOATS + PRIM_FLAGS_LANE] = Float.intBitsToFloat(PRIM_FLAG_IN_LIGHT_BUFFER);
+            // Preserve any existing flag bits (wind membership set by the mesher) and add NEE membership.
+            int flags = Float.floatToRawIntBits(p[pb + PRIM_FLAGS_LANE]) | PRIM_FLAG_IN_LIGHT_BUFFER;
+            p[pb + PRIM_FLAGS_LANE] = Float.intBitsToFloat(flags);
+            p[pb + PRIM_FLOATS + PRIM_FLAGS_LANE] = Float.intBitsToFloat(flags);
         }
     }
 

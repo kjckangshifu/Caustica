@@ -121,14 +121,22 @@ abstract class CompileShaders extends DefaultTask {
 		}
 		def includeDirs = srcDir.get().asFileTree.matching { include "**/*.slang" }.files
 				.collect { it.parentFile }.unique().sort { it.absolutePath }
+		// NUMOS host shaders (#include "numos/host/numos_host.slangh") need NUMOS's shader root on the
+		// include path and its own layout/flag conventions (see third_party/numos/tools/build_shaders.py).
+		def numosShaderRoot = new File(srcDir.get().asFile.parentFile, "third_party/numos/shaders")
+		if (numosShaderRoot.isDirectory()) {
+			includeDirs = (includeDirs + [numosShaderRoot]).unique().sort { it.absolutePath }
+		}
 		def compileOneSlang = { File src, File spv, List<String> extra ->
 			spv.parentFile.mkdirs()
 			def includes = [src.parentFile] + includeDirs.findAll { it != src.parentFile }
 			execOps.exec {
 				// Embed Slang source and line mappings in SPIR-V for RenderDoc/Nsight source debugging.
+				// NUMOS headers trip E30081 (its own build disables it), so those shaders skip -warnings-as-errors.
+				def warnFlags = src.parentFile.name == "numos_bridge"
+						? [] : ["-warnings-as-errors", "all", "-warnings-disable", "41012"]
 				commandLine([slangc.get(), src.absolutePath, "-target", "spirv",
-						"-profile", "spirv_1_5", "-matrix-layout-column-major",
-						"-warnings-as-errors", "all", "-warnings-disable", "41012", "-g"]
+						"-profile", "spirv_1_5", "-matrix-layout-column-major"] + warnFlags + ["-g"]
 						+ includes.collectMany { ["-I", it.absolutePath] } + extra
 						+ ["-o", spv.absolutePath])
 			}
@@ -155,12 +163,28 @@ abstract class CompileShaders extends DefaultTask {
 			def base = outBase(srcDir.get().asFile, src)
 			def spv = new File(scratchDir, "${base}.spv")
 			def worldIndirectRaygen = base == "pipelines/world/indirect.rgen"
+			def worldLssHit = base == "pipelines/world/closest_hit.rchit" || base == "pipelines/world/any_hit.rahit"
 			if (worldIndirectRaygen) {
 				// Keep a capability-free TraceRay fallback for devices without EXT SER, and
 				// publish the reordered variant separately when the extension is available.
 				compileOneSlang(src, spv, [])
 				compileOneSlang(src, new File(scratchDir, "pipelines/world/indirect_ser.rgen.spv"),
 						["-DCAUSTICA_ENABLE_EXT_SER", "-capability", "spvShaderInvocationReorderEXT"])
+			} else if (worldLssHit) {
+				// Base variant compiles the LSS hit branches out for devices without
+				// VK_NV_ray_tracing_linear_swept_spheres; the _lss variant enables them. The _lss
+				// SPIR-V carries the SPV_NV_linear_swept_spheres capability, so the pipeline only
+				// loads it when the extension is enabled on the device.
+				compileOneSlang(src, spv, [])
+				def lssBase = base.replace(".rchit", "_lss.rchit").replace(".rahit", "_lss.rahit")
+				compileOneSlang(src, new File(scratchDir, "${lssBase}.spv"),
+						["-DCAUSTICA_ENABLE_LSS", "-capability", "raytracing_lss"])
+			} else if (base.startsWith("pipelines/numos_bridge/")) {
+				// NUMOS host bridge: compiled with NUMOS's conventions (scalar layout, __SLANG__, zero-init,
+				// its own warning relaxation) so its AtmosphereArgs/Camera constant blocks match the C++
+				// structs byte for byte.
+				compileOneSlang(src, spv, ["-D__SLANG__", "-fvk-use-scalar-layout", "-zero-initialize",
+						"-Wno-30081", "-warnings-disable", "30081"])
 			} else {
 				// Pass A intentionally uses ordinary TraceRay.
 				compileOneSlang(src, spv, [])
@@ -461,6 +485,46 @@ def bundleAftermathNative = tasks.register("bundleAftermathNative") {
 }
 
 sourceSets.main.resources.srcDir(files(aftermathNativeGenRoot).builtBy(bundleAftermathNative))
+
+// NUMOS sky/atmosphere/cloud renderer (third_party/numos): bundles its prebuilt SPIR-V passes, the
+// night sky data and the numosshim native library into the mod resources. Sources are optional so a
+// checkout without third_party/numos still builds; the mod then leaves NUMOS unavailable at runtime.
+def numosAssetGenRoot = layout.buildDirectory.dir("generated/numos-assets")
+def numosDir = file("third_party/numos")
+def numosShimDir = file("build/native/numos_shim/release")
+def bundleNumosAssets = tasks.register("bundleNumosAssets") {
+	group = "build"
+	description = "Bundles NUMOS SPIR-V shaders, night sky data and numosshim into the mod resources."
+	outputs.dir(numosAssetGenRoot)
+	outputs.upToDateWhen { false }
+	doLast {
+		delete(numosAssetGenRoot)
+		def outRoot = numosAssetGenRoot.get().asFile
+		def spvDir = new File(numosDir, "build/spirv")
+		def skyDir = new File(numosDir, "assets/nightsky")
+		def shimNames = ["windows-x64": "numosshim.dll", "linux-x64": "libnumosshim.so"]
+		if (!spvDir.isDirectory() || !skyDir.isDirectory()) {
+			logger.warn("NUMOS sources not built under {} (missing build/spirv or assets/nightsky); NUMOS stays unavailable at runtime.", numosDir)
+			return
+		}
+		copy {
+			from(spvDir) { include "*.spv"; into "caustica/numos/spirv" }
+			from(skyDir) { include "stars.bin", "milkyway.bin", "starlight_low.bin", "moon.bin"; into "caustica/numos/nightsky" }
+			from(file("${numosDir}/LICENSE")) { rename { "NUMOS-LICENSE.txt" }; into "caustica/numos" }
+			from(file("${numosDir}/NOTICE")) { rename { "NUMOS-NOTICE.txt" }; into "caustica/numos" }
+			from(file("${numosDir}/THIRD_PARTY_NOTICES.md")) { rename { "NUMOS-THIRD_PARTY_NOTICES.md" }; into "caustica/numos" }
+			into outRoot
+		}
+		shimNames.each { platform, name ->
+			def src = new File(numosShimDir, name)
+			if (src.isFile()) {
+				copy { from src; into new File(outRoot, "caustica/natives/${platform}") }
+			}
+		}
+	}
+}
+
+sourceSets.main.resources.srcDir(files(numosAssetGenRoot).builtBy(bundleNumosAssets))
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25

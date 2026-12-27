@@ -33,6 +33,20 @@ public abstract class FrontendCommandEncoderMixin {
                 || !descriptor.layout().attachmentFormats().getFirst().hasColorAspect()) {
             return descriptor; // leave depth-only passes (e.g. 3D HUD depth integration) on their target
         }
+        // Only retarget passes that actually draw into the real main target. Mods frequently create their own
+        // offscreen color targets during the same window (e.g. Xaero renders its minimap into an
+        // ImprovedFramebuffer by swapping GameRenderer.mainRenderTarget); those must stay on their own
+        // textures or their content ends up stretched across the overlay.
+        boolean targetsMain = false;
+        for (RenderPassDescriptor.Attachment attachment : descriptor.attachments()) {
+            if (RtUiOverlay.isRedirectSource(attachment.textureView())) {
+                targetsMain = true;
+                break;
+            }
+        }
+        if (!targetsMain) {
+            return descriptor;
+        }
 
         List<RenderPassDescriptor.Attachment> attachments = new ArrayList<>(descriptor.attachments().size());
         for (RenderPassDescriptor.Attachment attachment : descriptor.attachments()) {

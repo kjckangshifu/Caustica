@@ -14,6 +14,7 @@
 import world_common;
 import math;
 import bindings;
+import wind;
 
 static const float ALPHA_CUTOFF = 0.5;        // terrain (matches the cutout block models)
 static const float ENTITY_ALPHA_CUTOFF = 0.1; // entities: only discard near-fully-transparent texels
@@ -46,6 +47,24 @@ float alphaDitherThreshold(uint salt) {
 
 [shader("anyhit")]
 void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) {
+#ifdef CAUSTICA_ENABLE_LSS
+    // LSS primitives. The fishing line and lightning (LSS_LINE_BIT / LSS_LIGHTNING_BIT) are opaque:
+    // accept the hit untouched. Precipitation dithers stochastically instead of a texture alpha —
+    // rain streaks are thin and mostly see-through, snow flakes stay near-opaque. Ignored hits keep
+    // traversal walking; accepted hits fall through to closest-hit with no other work here.
+    if (IsLssHit()) {
+        if ((InstanceID() & (LSS_LINE_BIT | LSS_LIGHTNING_BIT)) == 0u) {
+            float2x4 lss = GetLssPositionsAndRadii();
+            float3 axis = lss[1].xyz - lss[0].xyz;
+            float alpha = dot(axis, axis) > 1.0e-12 ? 0.35 : 0.95;
+            uint salt = PrimitiveIndex() * 1664525u ^ asuint(RayTCurrent());
+            if (alphaDitherThreshold(salt) >= alpha) {
+                IgnoreHit();
+            }
+        }
+        return;
+    }
+#endif
     uint pid = PrimitiveIndex();
     float2 attribs = attr.barycentrics;
     float3 bary = float3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
@@ -146,7 +165,12 @@ void main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attr) 
     // Cutout geometry: alpha from the atlas. PrimitiveIndex() restarts at 0 per geometry, so re-add this
     // bucket's triangle base to index the section's packed corner-UV array (3 UVs per triangle).
     ConstPtr<float2> uvs = ConstPtr<float2>(sec.uvAddr);
-    float2 uv = bary.x * uvs[3u * tri + 0u] + bary.y * uvs[3u * tri + 1u] + bary.z * uvs[3u * tri + 2u];
+    float2 uv0 = uvs[3u * tri + 0u];
+    float2 uv1 = uvs[3u * tri + 1u];
+    float2 uv2 = uvs[3u * tri + 2u];
+    float2 uv = bary.x * uv0 + bary.y * uv1 + bary.z * uv2;
+    // Vegetation wind bends vertices in the section's updatable wind BLAS, so the alpha test uses the
+    // hit triangle's texture UVs directly.
     if (blockAlbedoAtlas.SampleLevel(uv, 0.0).a < ALPHA_CUTOFF) {
         IgnoreHit();
     }

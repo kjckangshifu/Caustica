@@ -13,8 +13,9 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutBindingFlagsCreateInfo;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
-import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+import org.lwjgl.vulkan.VkPipelineCreateFlags2CreateInfoKHR;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
+import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkRayTracingPipelineCreateInfoKHR;
 import org.lwjgl.vulkan.VkRayTracingShaderGroupCreateInfoKHR;
@@ -39,6 +40,7 @@ import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 import static dev.comfyfluffy.caustica.rt.RtContext.check;
 import static dev.comfyfluffy.caustica.rt.pipeline.RtBindings.*;
 import static org.lwjgl.vulkan.EXTOpacityMicromap.VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+import static org.lwjgl.vulkan.NVRayTracingLinearSweptSpheres.VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
@@ -176,6 +178,9 @@ public final class RtPipeline {
                     .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            binds.get(WORLD_CLOUD_SHADOW).binding(WORLD_CLOUD_SHADOW)
+                    .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1).stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
             VkDescriptorSetLayoutCreateInfo dslci = VkDescriptorSetLayoutCreateInfo.calloc(stack).sType$Default().pBindings(binds);
             LongBuffer p = stack.mallocLong(1);
             check(VK10.vkCreateDescriptorSetLayout(vk, dslci, null, p), "vkCreateDescriptorSetLayout");
@@ -328,6 +333,18 @@ public final class RtPipeline {
             if (RtDeviceBringup.ommEnabled()) {
                 rtpci.get(0).flags(VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT);
             }
+            // LSS/spheres pipeline flag lives in the 64-bit VkPipelineCreateFlags2KHR, which the
+            // legacy 32-bit flags field cannot carry: attach a flags2 struct via pNext when the
+            // device enabled VK_NV_ray_tracing_linear_swept_spheres.
+            if (RtDeviceBringup.lssEnabled() || RtDeviceBringup.lssSpheresEnabled()) {
+                long flags2 = 0L;
+                if (RtDeviceBringup.lssEnabled()) {
+                    flags2 |= VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV;
+                }
+                VkPipelineCreateFlags2CreateInfoKHR createFlags2 = VkPipelineCreateFlags2CreateInfoKHR
+                        .calloc(stack).sType$Default().flags(flags2);
+                rtpci.get(0).pNext(createFlags2);
+            }
             LongBuffer pPipeline = stack.mallocLong(1);
             VulkanDiagnostics.breadcrumb("create RT pipeline '" + label + "' (" + raygenCount + " raygen, "
                     + groupCount + " shader groups)");
@@ -477,6 +494,11 @@ public final class RtPipeline {
     public void setSkyLuts(long skyViewImageView, long transmittanceImageView, long sampler) {
         writeAtlasBinding(WORLD_SKY_VIEW, skyViewImageView, sampler);
         writeAtlasBinding(WORLD_TRANSMITTANCE, transmittanceImageView, sampler);
+    }
+
+    /** Bind the world-space cloud shadow transmittance map built by the NUMOS bridge. */
+    public void setCloudShadowMap(long imageView, long sampler) {
+        writeAtlasBinding(WORLD_CLOUD_SHADOW, imageView, sampler);
     }
 
     private void writeAtlasBinding(int binding, long imageView, long sampler) {

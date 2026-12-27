@@ -88,6 +88,25 @@ public struct WorldPush {
     // near mid-grey at any scene brightness; the display pass divides it back out, so the two cancel
     // exactly and this cannot change the image. 1.0 disables it.
     public float    preExposure;
+    // Height fog along the primary camera segment (see fog.slang). x: extinction per block at the
+    // reference height, y: reference height (rebased world Y of sea level), z: e-folding height in
+    // blocks, w: Henyey-Greenstein anisotropy. Scatter: x sun single-scatter scale, y sky ambient
+    // scale, z shadow-visibility weight for light shafts, w enabled (1 = on, 0 = skip entirely).
+    public float4   fogParams;
+    public float4   fogScatter;
+    public float3   fogAlbedo;
+    // Vegetation wind field (see wind.slang). x: animation time (s), y: amplitude scale (0 disables
+    // the field entirely), z: speed scale, w: reserved.
+    public float4   windParams;
+    // Local-light single scattering in the primary height fog. x: gain (0 disables it), yzw reserved.
+    public float4   fogLocal;
+    // World-space cloud sun transmittance map (built by the NUMOS bridge from its cloud shadow map).
+    // x: enabled (1 = sample numosCloudShadow), y: 1 / (2 * map half extent in blocks), zw reserved.
+    // The map is centred on the previous frame's camera, so sampling offsets by camDelta.
+    public float4   cloudParams;
+    // Rain/snow coupling. x: smoothed rain wetness (0..1+), y: smoothed snow cover (0..1+),
+    // z: local precipitation intensity (rain/snow + thunder, for overcast dimming), w: puddle strength (0..1).
+    public float4   weatherParams;
 };
 
 // 32-byte hot area-light record. Linear ACEScg radiance uses packed R11G11B10; the
@@ -133,6 +152,15 @@ public struct LightGridSpan {
 
 // TerrainPrim.flags bit 0: this emissive quad is in the light buffer (RtLightCollector membership).
 public static const uint TERRAIN_PRIM_IN_LIGHT_BUFFER = 1u;
+// TerrainPrim.flags wind membership (see wind.slang): bending plants (grass/flowers/crops/vines) and
+// leaf-block rustle. Both stages read the same flags so the alpha-tested silhouette, the shading
+// lookup and the shadow any-hit displace identically.
+public static const uint TERRAIN_PRIM_WIND_PLANT = 2u;
+public static const uint TERRAIN_PRIM_WIND_LEAF = 4u;
+// Hanging vegetation (vines, hanging roots/moss, cave vines): rooted at the block's top edge.
+public static const uint TERRAIN_PRIM_WIND_HANGING = 8u;
+public static const uint TERRAIN_PRIM_WIND_MASK = TERRAIN_PRIM_WIND_PLANT | TERRAIN_PRIM_WIND_LEAF |
+        TERRAIN_PRIM_WIND_HANGING;
 
 // Largest finite half. Producers of fp16 HDR storage clamp to this instead of letting the conversion
 // round up to +inf and propagate as NaN — world.rgen's rgba16f outImage store most of all, which is the
@@ -190,6 +218,11 @@ public static const uint PAYLOAD_PENUMBRA_RAY = 256u;
 // meaningful on a miss and this bit only on a hit, so they never need to be read together, but they get
 // distinct bits anyway to keep the two concerns unambiguous.
 public static const uint PAYLOAD_DIELECTRIC_ENTERING = 8u;
+// Set by world.rchit on cutout terrain and wind-swayed foliage (leaves/plants): wetness skips puddles and
+// snow cover on these surfaces, which have no solid top face to pool or accumulate on.
+public static const uint PAYLOAD_FOLIAGE = 512u;
+// Set by world.rchit on dynamic entities: rain darkens/glosses them but never pools puddles or snow caps.
+public static const uint PAYLOAD_ENTITY = 1024u;
 public static const uint PAYLOAD_EMISSION_SOURCE_SHIFT = 4u;
 public static const uint PAYLOAD_EMISSION_SOURCE_MASK = 7u;
 public static const uint EMISSION_SOURCE_NONE = 0u;
@@ -282,7 +315,9 @@ public struct EntityGeom {
 // TLAS instance-custom-index encoding + terrain geometry buckets (shared by rahit/rchit).
 public static const uint ENTITY_BIT = 0x800000u;
 public static const uint PARTICLE_BIT = 0x400000u; // particles share the entity cutout path
-public static const uint IDX_MASK = 0x3FFFFFu;     // low 22 bits = geom-table index
+public static const uint LSS_LINE_BIT = 0x200000u; // LSS fishing line, no table entry
+public static const uint LSS_LIGHTNING_BIT = 0x100000u; // LSS emissive lightning chains, no table entry
+public static const uint IDX_MASK = 0x0FFFFFu;     // low 20 bits = geom-table index (bits 20/21 = LSS flags)
 public static const uint BUCKET_CUTOUT = 1u;
 public static const uint BUCKET_TRANSLUCENT = 2u;
 public static const uint BUCKET_WATER = 3u;

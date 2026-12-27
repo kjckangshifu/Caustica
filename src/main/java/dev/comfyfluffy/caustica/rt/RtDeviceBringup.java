@@ -19,6 +19,7 @@ import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPipelineFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPipelinePropertiesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT;
@@ -36,6 +37,7 @@ import static org.lwjgl.vulkan.KHRRayTracingPipeline.VK_KHR_RAY_TRACING_PIPELINE
 import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRRayQuery.VK_KHR_RAY_QUERY_EXTENSION_NAME;
 import static org.lwjgl.vulkan.EXTOpacityMicromap.VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME;
+import static org.lwjgl.vulkan.NVRayTracingLinearSweptSpheres.VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME;
 import static org.lwjgl.vulkan.NVLowLatency2.VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME;
 import static org.lwjgl.vulkan.EXTRayTracingInvocationReorder.VK_EXT_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
@@ -85,9 +87,15 @@ public final class RtDeviceBringup {
      * opacity micromaps let the hardware skip {@code world.rahit} on fully-opaque/transparent cutout micro-
      * triangles, so the alpha-test any-hit runs only on the foliage silhouette. Hardware-accelerated on RTX
      * 40-series and Blackwell; absent / software elsewhere, hence optional.
+     * <p>{@code VK_NV_ray_tracing_linear_swept_spheres} (any-hit/hit opt, M0-M1): hardware ray-traced
+     * capsules (linear swept spheres) and spheres as BLAS primitives — the precipitation system's
+     * raindrops are zero-length-ish capsule streaks and snowflakes are spheres, so the hardware
+     * intersects them directly without triangle tessellation. Blackwell / RTX 50-series first; absent
+     * on older hardware, where precipitation falls back to the triangle billboard path.
      */
     public static final List<String> OPTIONAL_RT_EXTENSIONS = List.of(
-            VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+            VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME,
+            VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
 
     /**
      * NVIDIA Reflex. {@code VK_NV_low_latency2} adds no feature bits (function-only extension). Bundled with
@@ -102,6 +110,8 @@ public final class RtDeviceBringup {
     private static volatile boolean rtRequested;
     private static volatile SerBackend serBackend = SerBackend.NONE;
     private static volatile boolean ommEnabled; // VK_EXT_opacity_micromap actually enabled on the device
+    private static volatile boolean lssEnabled; // VK_NV_ray_tracing_linear_swept_spheres: linearSweptSpheres feature enabled
+    private static volatile boolean lssSpheresEnabled; // same extension: spheres geometry feature enabled
     private static volatile boolean reflexEnabled; // VK_NV_low_latency2 is available on the device (user toggle is separate)
     private static volatile boolean presentIdEnabled; // VK_KHR_present_id actually enabled on the device
     private static volatile boolean wideLinesEnabled; // VkPhysicalDeviceFeatures.wideLines actually enabled
@@ -124,6 +134,8 @@ public final class RtDeviceBringup {
             new VulkanPNextStruct(VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT.class);
     private static final VulkanPNextStruct OMM_FEATURES_STRUCT =
             new VulkanPNextStruct(VkPhysicalDeviceOpacityMicromapFeaturesEXT.class);
+    private static final VulkanPNextStruct LSS_FEATURES_STRUCT =
+            new VulkanPNextStruct(VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV.class);
     private static final VulkanPNextStruct PRESENT_ID_FEATURES_STRUCT =
             new VulkanPNextStruct(VkPhysicalDevicePresentIdFeaturesKHR.class);
 
@@ -151,6 +163,10 @@ public final class RtDeviceBringup {
             new VulkanFeature(SER_EXT_FEATURES_STRUCT, "rayTracingInvocationReorder");
     private static final VulkanFeature OMM_FEATURE =
             new VulkanFeature(OMM_FEATURES_STRUCT, "micromap");
+    private static final VulkanFeature LSS_SWEPT_SPHERES_FEATURE =
+            new VulkanFeature(LSS_FEATURES_STRUCT, "linearSweptSpheres");
+    private static final VulkanFeature LSS_SPHERES_FEATURE =
+            new VulkanFeature(LSS_FEATURES_STRUCT, "spheres");
     private static final VulkanFeature PRESENT_ID_FEATURE =
             new VulkanFeature(PRESENT_ID_FEATURES_STRUCT, "presentId");
     private static final VulkanFeature WIDE_LINES_FEATURE =
@@ -188,7 +204,8 @@ public final class RtDeviceBringup {
     }
 
     private record FeatureSupport(List<String> missingRequired, SerBackend serBackend,
-                                  boolean omm, boolean presentId, boolean wideLines) {
+                                  boolean omm, boolean presentId, boolean wideLines,
+                                  boolean lssSweptSpheres, boolean lssSpheres) {
         boolean supportsRt() {
             return missingRequired.isEmpty();
         }
@@ -217,6 +234,17 @@ public final class RtDeviceBringup {
     /** True if {@code VK_EXT_opacity_micromap} was enabled on the device (gate on + device support). */
     public static boolean ommEnabled() {
         return ommEnabled;
+    }
+
+    /** True if {@code VK_NV_ray_tracing_linear_swept_spheres} + its {@code linearSweptSpheres}
+     *  feature are enabled on the device: LSS capsules are usable as BLAS geometry. */
+    public static boolean lssEnabled() {
+        return lssEnabled;
+    }
+
+    /** True if the same extension's {@code spheres} feature is enabled (sphere BLAS geometry). */
+    public static boolean lssSpheresEnabled() {
+        return lssSpheresEnabled;
     }
 
     /** True if {@code VK_NV_low_latency2} (Reflex) is available and enabled on the device; the user toggle is separate. */
@@ -385,6 +413,9 @@ public final class RtDeviceBringup {
         if (support.omm) {
             supported.add(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
         }
+        if (support.lssSweptSpheres || support.lssSpheres) {
+            supported.add(VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
+        }
     if (physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
             supported.add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
             if (support.presentId) {
@@ -417,6 +448,11 @@ public final class RtDeviceBringup {
             if (queryOmm) {
                 OMM_FEATURE.struct().findOrCreateStructInPNextChain(available, stack);
             }
+            boolean queryLss = physicalDevice.hasDeviceExtension(
+                    VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
+            if (queryLss) {
+                LSS_FEATURES_STRUCT.findOrCreateStructInPNextChain(available, stack);
+            }
             boolean queryPresentId = physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)
                     && physicalDevice.hasDeviceExtension(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             if (queryPresentId) {
@@ -437,7 +473,9 @@ public final class RtDeviceBringup {
             return new FeatureSupport(missing, supportedSer,
                     queryOmm && OMM_FEATURE.get(available),
                     queryPresentId && PRESENT_ID_FEATURE.get(available),
-                    WIDE_LINES_FEATURE.get(available));
+                    WIDE_LINES_FEATURE.get(available),
+                    queryLss && LSS_SWEPT_SPHERES_FEATURE.get(available),
+                    queryLss && LSS_SPHERES_FEATURE.get(available));
         }
     }
 
@@ -484,6 +522,8 @@ public final class RtDeviceBringup {
         rtRequested = false;
         serBackend = SerBackend.NONE;
         ommEnabled = false;
+        lssEnabled = false;
+        lssSpheresEnabled = false;
         reflexEnabled = false;
         presentIdEnabled = false;
         wideLinesEnabled = false;
@@ -546,6 +586,17 @@ public final class RtDeviceBringup {
             features.add(OMM_FEATURE);
         }
 
+        // Optional: NVIDIA linear swept spheres (capsule/sphere BLAS primitives for precipitation).
+        // Each feature bit is independent; enabling the extension with only one bit still works.
+        lssEnabled = support.lssSweptSpheres;
+        lssSpheresEnabled = support.lssSpheres;
+        if (lssEnabled) {
+            features.add(LSS_SWEPT_SPHERES_FEATURE);
+        }
+        if (lssSpheresEnabled) {
+            features.add(LSS_SPHERES_FEATURE);
+        }
+
         // Optional: NVIDIA Reflex (VK_NV_low_latency2). Function-only extension, no feature struct to add.
         // Enable it whenever the device supports it so the user-facing toggle can change at runtime.
         reflexEnabled = physicalDevice.hasDeviceExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
@@ -563,7 +614,10 @@ public final class RtDeviceBringup {
         CausticaMod.LOGGER.info(
                 "Ray tracing: enabling {}{}{} + features [bufferDeviceAddress, accelerationStructure, rayTracingPipeline, rayQuery, SER={}"
                         + (wideLinesEnabled ? ", wideLines(max=" + maxLineWidth + ")" : "")
-                        + (ommEnabled ? ", opacityMicromap" : "") + "] + overlayMsaa=" + overlayMsaaSamples + "x on [{}]",
+                        + (ommEnabled ? ", opacityMicromap" : "")
+                        + (lssEnabled ? ", linearSweptSpheres" : "")
+                        + (lssSpheresEnabled ? ", spheres" : "")
+                        + "] + overlayMsaa=" + overlayMsaaSamples + "x on [{}]",
                 RT_EXTENSIONS, serBackend.extensionName == null ? "" : " + " + serBackend.extensionName,
                 optionalExtensions.isEmpty() ? "" : " + " + optionalExtensions,
                 serBackend.label, physicalDevice.deviceName());
@@ -620,6 +674,11 @@ public final class RtDeviceBringup {
                             ommProps.maxOpacity4StateSubdivisionLevel(), ommProps.maxOpacity2StateSubdivisionLevel());
                 } else {
                     maxOpacity4StateSubdivisionLevel = 0;
+                }
+                if (lssEnabled || lssSpheresEnabled) {
+                    CausticaMod.LOGGER.info(
+                            "Linear swept spheres enabled — linearSweptSpheres={}, spheres={}",
+                            lssEnabled, lssSpheresEnabled);
                 }
             }
             if (reflexEnabled) {

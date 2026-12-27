@@ -5,8 +5,11 @@
 	"name": "Caustica",
 	"description": "Hardware-ray-traced renderer with DLSS Ray Reconstruction for the Minecraft Vulkan backend.",
 	"authors": [
-		"i"
+		"kjckangshifu"
 	],
+	"contributors": {
+		"ComfyFluffy": "Author of the original Caustica"
+	},
 	"license": "LGPL-3.0-or-later",
 	"environment": "client",
 	"entrypoints": {

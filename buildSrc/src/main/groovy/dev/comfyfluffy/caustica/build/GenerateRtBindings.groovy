@@ -34,6 +34,7 @@ abstract class GenerateRtBindings extends DefaultTask {
                     NRD_DIFF_SIGNAL: "nrdDiffSignal", NRD_SPEC_SIGNAL: "nrdSpecSignal", VIEWZ: "gViewZ",
                     NRD_SHADOW_TERM: "nrdShadowTerm", NRD_PENUMBRA: "nrdPenumbra",
                     CELESTIALS: "celestialsAtlas", SKY_VIEW: "skyViewLut", TRANSMITTANCE: "transmittanceLut",
+                    CLOUD_SHADOW: "numosCloudShadow",
                     ENTITY_ALBEDO: "entityAlbedoTex", MATERIAL_SURFACE0: "materialSurface0Tex",
                     MATERIAL_NORMAL_AO: "materialNormalAoTex", MATERIAL_SURFACE1: "materialSurface1Tex"]],
             [prefix: "NRD_PREPARE", source: "pipelines/nrd/prepare.comp.slang", resources: [

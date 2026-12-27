@@ -49,6 +49,39 @@ float3 sampleBloom(int2 outputPixel, uint outputWidth, uint outputHeight) {
     return bloomImage.SampleLevel(uv, 0.0).rgb;
 }
 
+static const float3 ACESCG_LUMA = float3(0.27222872, 0.67408177, 0.05368952);
+
+// Photographic grade on exposed scene-linear ACEScg, applied before the scene-referred look LUT. Doing
+// every operation here keeps SDR and HDR on one grade and lets ACES 2.0's highlight roll-off absorb the
+// boosted highlights; the vignette is a lens multiply, so it belongs before the display transform too.
+float3 applyGrade(float3 exposed, int2 pixel, uint width, uint height) {
+    if (pc.gradeEnabled == 0) {
+        return exposed;
+    }
+    float3 color = max(exposed, float3(0.0));
+    // Contrast is a power curve about 18% diffuse grey: exact mid-grey stays fixed, shadows deepen and
+    // highlights lift without clipping hard.
+    float contrast = clamp(pc.gradeContrast, 0.2, 2.0);
+    float3 pivot = float3(0.18);
+    color = pivot * pow(max(color, float3(1.0e-9)) / pivot, float3(contrast));
+    // Saturation scales the chroma about the transport luminance, then clamps the out-of-gamut excursions
+    // a saturation above 1 produces.
+    float luminance = dot(color, ACESCG_LUMA);
+    color = max(luminance + (color - luminance) * clamp(pc.gradeSaturation, 0.0, 2.0), float3(0.0));
+    // Split toning: multiplicative tint blends from the highlight tint to the shadow tint as luminance
+    // falls, pivoting around 18% grey's neighbourhood.
+    float shadowWeight = 1.0 - smoothstep(0.02, 0.6, dot(color, ACESCG_LUMA));
+    color *= lerp(max(pc.gradeHighlightTint, float3(0.0)), max(pc.gradeShadowTint, float3(0.0)),
+            shadowWeight);
+    // Vignette normalized so the frame corners reach radius 1, aspect-corrected.
+    float2 p = (float2(pixel) + 0.5) / float2(width, height) * 2.0 - 1.0;
+    float aspect = float(width) / float(height);
+    float2 extent = float2(aspect, 1.0);
+    float radius = length(p * extent) / length(extent);
+    float falloff = 1.0 - clamp(pc.gradeVignette, 0.0, 1.0) * smoothstep(0.35, 1.0, radius);
+    return max(color * falloff, float3(0.0));
+}
+
 // Artistic gamma after the view/display transform. Apply the curve to display luminance and scale
 // RGB uniformly instead of exponentiating each channel: this lifts shadows/midtones without pulling
 // chromaticities toward white. The uniform scale is limited at the display boundary so saturated
@@ -155,7 +188,8 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
     float exposure = max(exposureImage[int2(0, 0)], 0.0);
     float3 exposedAcesCg = max(rt.rgb * exposure, float3(0.0));
     exposedAcesCg += sampleBloom(pix, w, h) * max(pc.bloomStrength, 0.0);
-    float3 lookedAcesCg = applyLook(exposedAcesCg);
+    float3 gradedAcesCg = applyGrade(exposedAcesCg, pix, w, h);
+    float3 lookedAcesCg = applyLook(gradedAcesCg);
     outputImage[pix] = float4(tonemap(lookedAcesCg), 1.0);
 
     if (pc.hdrEnabled != 0) {

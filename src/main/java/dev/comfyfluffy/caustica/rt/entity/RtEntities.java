@@ -11,6 +11,8 @@ import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.ParticleGroup;
 import net.minecraft.client.particle.ParticleRenderType;
 import net.minecraft.client.particle.SingleQuadParticle;
+import net.minecraft.client.particle.SnowflakeParticle;
+import net.minecraft.client.particle.WaterDropParticle;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -18,10 +20,12 @@ import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
+import net.minecraft.client.renderer.entity.state.FishingHookRenderState;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -34,11 +38,13 @@ import org.lwjgl.system.MemoryUtil;
 
 import dev.comfyfluffy.caustica.rt.RtComposite;
 import dev.comfyfluffy.caustica.rt.RtContext;
+import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtFrameStats;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor.GraphicsUse;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor.GraphicsUseWaiter;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor.TrackedGraphicsUse;
+import dev.comfyfluffy.caustica.rt.RtPrecipitation;
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 import dev.comfyfluffy.caustica.rt.pipeline.RtPipeline;
@@ -66,7 +72,7 @@ import java.util.Queue;
  * entity path. A per-frame entity geometry table ({@code {primAddr, idxAddr, uvAddr, disp, triBase[]}})
  * gives the hit shader each entity's per-triangle data, motion-vector displacement, and the base needed
  * to map each BLAS geometry's local primitive index into the packed index/primitive arrays.
- * Non-model entities (items/arrows — geometry via submitItem/submitBlockModel, which the collector
+ * Non-model entities (items/arrows —geometry via submitItem/submitBlockModel, which the collector
  * ignores) are skipped.
  *
  * <p>Per-frame cost is real (per-entity capture + buffer uploads + a BLAS build); capped by {@code
@@ -84,12 +90,27 @@ public final class RtEntities {
     public static final int ENTITY_BIT = 0x800000;
     /** Custom-index flag (bit 22) marking a particle billboard instance (shares the entity geom table). */
     public static final int PARTICLE_BIT = 0x400000;
+    /**
+     * Custom-index flag (bit 21) marking an LSS thin-line instance (leads / fishing line). No geometry
+     * table entry backs it —the LSS hit branches read nothing from the table —but the geom-table
+     * index mask shrinks to 21 bits to keep the flag clear on entity/particle indices.
+     */
+    public static final int LSS_LINE_BIT = 0x200000;
+    /**
+     * Custom-index flag (bit 20) marking an LSS lightning instance (emissive capsule chains; the hit
+     * shaders key their bright emission and the opaque any-hit off this bit). Same no-table-entry
+     * deal as {@link #LSS_LINE_BIT}; the geom-table index mask shrinks to 20 bits accordingly.
+     */
+    public static final int LSS_LIGHTNING_BIT = 0x100000;
     // TLAS visibility-mask bits, ANDed against the per-ray cull mask in world.rgen. Bit 0 = secondary rays
-    // (shadows / GI / reflections, CULL_SECONDARY); bit 1 = the primary camera ray (CULL_PRIMARY).
+    // (shadows / GI / reflections, CULL_SECONDARY); bit 1 = the primary camera ray (CULL_PRIMARY); bit 2 =
+    // rain/snow sky-exposure rays (CULL_SKY), which only terrain occludes (entities and the player self never
+    // leave dry/snow-free footprints around themselves).
     private static final int MASK_SECONDARY = 0x01;
     private static final int MASK_PRIMARY = 0x02;
-    /** Default mask: visible to every ray (terrain and ordinary entities use this). */
-    private static final int MASK_ALL = 0xFF;
+    private static final int MASK_SKY = 0x04;
+    /** Default entity mask: visible to every ray except terrain-only sky-exposure rays. */
+    private static final int MASK_ALL = 0xFF & ~MASK_SKY;
     /** Particles are primary-ray-only: visible/lit by the camera path, invisible to shadows/GI/reflections. */
     private static final int PARTICLE_MASK = MASK_PRIMARY;
     public static boolean particlesEnabled() {
@@ -126,14 +147,14 @@ public final class RtEntities {
         return CausticaConfig.Rt.Entities.entityMapCapacity();
     }
 
-    // Chunk radius around the player to scan for block entities (chests/signs/…) each frame.
+    // Chunk radius around the player to scan for block entities (chests/signs/… each frame.
     private static int beViewChunks() {
         return CausticaConfig.Rt.Entities.BE_VIEW_CHUNKS.value();
     }
 
     // Block entities keep a cached mesh + BLAS keyed by BlockPos. Each frame the BE is re-meshed (cheap)
-    // and its mesh hashed; the expensive BLAS is rebuilt ONLY when the mesh actually changed — so static
-    // BEs cost no GPU work while animating ones (chest lid, spawner, …) rebuild every frame. New/changed
+    // and its mesh hashed; the expensive BLAS is rebuilt ONLY when the mesh actually changed —so static
+    // BEs cost no GPU work while animating ones (chest lid, spawner, … rebuild every frame. New/changed
     // rebuilds are capped per frame so a burst of newly loaded chunks can't stall (over-budget BEs keep
     // their last geometry / pop in over later frames, like terrain's worker dispatch budget).
     private static int beBuildsPerFrame() {
@@ -153,7 +174,7 @@ public final class RtEntities {
     //
     // Rigid reuse: when this frame's capture is a rigid transform (translation and/or yaw) of the mesh the
     // entity's AS was last built from, reference that AS with the fitted TLAS instance transform and skip
-    // the mesh upload + refit entirely — still mobs, item frames/armor stands, and spinning/bobbing
+    // the mesh upload + refit entirely —still mobs, item frames/armor stands, and spinning/bobbing
     // dropped items become table-entry + instance writes only.
 
     // Max per-axis residual (blocks) for a capture to count as a rigid transform of the reference mesh.
@@ -188,13 +209,22 @@ public final class RtEntities {
     // Particle capture: a VertexConsumer adapter that funnels MC's billboard quads into `capture` (the
     // shared entity mesh). We extract each live particle into `particleScratch`, accumulate per-vertex
     // motion-vector displacements in `particleDisp`, and key the previous-frame center off particle
-    // identity in `particlePrev` (rebuilt each frame → prunes dead particles).
+    // identity in `particlePrev` (rebuilt each frame →prunes dead particles).
     private final RtParticleCapture particleCapture = new RtParticleCapture(capture);
     private final QuadParticleRenderState particleScratch = new QuadParticleRenderState();
     private final FloatArrayList particleDisp = new FloatArrayList();
     private IdentityHashMap<Particle, ParticlePrev> particlePrev = new IdentityHashMap<>();
     private IdentityHashMap<Particle, ParticlePrev> particleCur = new IdentityHashMap<>();
     private final float[] particleCenterScratch = new float[3];
+    // LSS thin-line segment (the fishing line) captured from this frame's render states, in WORLD
+    // space as {startX, startY, startZ, endX, endY, endZ}. Filled during captureEntities (which
+    // already runs the vanilla extract that populates lineOriginOffset), consumed by RtLssLines via
+    // RtComposite later in the same frame, and cleared on the next capture.
+    private final ArrayList<float[]> lssLineSegments = new ArrayList<>();
+    // LSS lightning bolt anchors captured this frame, world space {x, y, z, entityId} per bolt.
+    // Checked before the entity-cap break below so a strike is never skipped just because the
+    // ordinary capture budget ran out; bolts render from RtLssLightning's own pool.
+    private final ArrayList<float[]> lssBoltAnchors = new ArrayList<>();
 
     /** Previous frame's particle center (rebase-space) + that frame's rebase origin, for the MV diff. */
     private static final class ParticlePrev {
@@ -247,7 +277,7 @@ public final class RtEntities {
 
     // This frame's visible name tags (see NameTagEntity), captured off the SAME EntityRenderState vanilla's
     // own EntityRenderer.extractNameTags already populates (shouldShowName/crosshair-look/distance rules,
-    // computed as a side effect of the dispatcher.extractEntity call captureEntities already makes) — no
+    // computed as a side effect of the dispatcher.extractEntity call captureEntities already makes) —no
     // reimplementation of that logic. Positions are rebase-space (same convention as glowBatches); consumed
     // by RtNameTagFeature's raster pass, which reuses glowCamOffset{X,Y,Z} (same camera, same frame).
     private final List<NameTagEntity> nameTagBatches = new ArrayList<>();
@@ -257,7 +287,7 @@ public final class RtEntities {
         return nameTagBatches;
     }
 
-    /** This frame's camera orientation (view-to-world rotation) — the billboard rotation name tags face. */
+    /** This frame's camera orientation (view-to-world rotation) —the billboard rotation name tags face. */
     public Quaternionf cameraOrientation() {
         return cameraState.orientation;
     }
@@ -289,7 +319,7 @@ public final class RtEntities {
 
     /**
      * Cached block-entity geometry. The mesh is captured in <b>block-local</b> space (identity submit pose),
-     * so it is rebase-independent — only the per-frame TLAS instance transform ({@code blockPos − rebase})
+     * so it is rebase-independent —only the per-frame TLAS instance transform ({@code blockPos −rebase})
      * changes, exactly like a terrain section. The BLAS + mesh buffers are this entry's own VMA allocations
      * and persist until the BE is evicted (out of window / unloaded) or rebuilt (its mesh changed);
      * {@code idx/uv/prim} are read by the hit shader every frame via the geometry table, so they must stay
@@ -302,8 +332,8 @@ public final class RtEntities {
         long indexAddr, uvAddr, primAddr;
         int[] bucketTris;
         int bx, by, bz;                          // block position (drives the per-frame instance transform)
-        long meshHash;                           // hash of the captured mesh — rebuild only when it changes
-        long lastSeen;                           // last frame this BE was in the scan window — for eviction
+        long meshHash;                           // hash of the captured mesh —rebuild only when it changes
+        long lastSeen;                           // last frame this BE was in the scan window —for eviction
         float[] prevVerts;                       // block-local verts at this build, for the per-vertex MV diff
         final TrackedGraphicsUse graphicsUse = new TrackedGraphicsUse();
     }
@@ -335,7 +365,7 @@ public final class RtEntities {
         final EntitySlot[] ring = new EntitySlot[REFIT_RING];
         int cursor;
         long lastSeen;
-        // Rigid-reuse reference (refAccel == null → no reusable build yet). refVerts are the exact
+        // Rigid-reuse reference (refAccel == null →no reusable build yet). refVerts are the exact
         // positions the AS was last built/refit from; a frame whose capture is a rigid transform of them
         // reuses the AS through the TLAS instance transform. Reuse frames only READ the AS, so referencing
         // the last-written ring slot while it is in flight is safe.
@@ -369,12 +399,12 @@ public final class RtEntities {
 
     /** One glowing entity's body mesh (rebased-space positions, copied out of {@link #capture} before the
      *  next entity resets it) plus its vanilla outline colour, for {@code RtGlowOutlineFeature}'s full-res raster
-     *  mask pass. Captured as a side effect of the normal RT capture — no extra posing/animation work. */
+     *  mask pass. Captured as a side effect of the normal RT capture —no extra posing/animation work. */
     public record GlowEntity(float[] verts, int[] idx, int color) {
     }
 
     /** One visible name tag: display text + the attachment point's world position (rebase-space, same
-     *  convention as entity capture — see {@link RtEntities#glowCamOffsetX()} for the camera-relative
+     *  convention as entity capture —see {@link RtEntities#glowCamOffsetX()} for the camera-relative
      *  offset needed to finish the transform to camera-relative space). */
     public record NameTagEntity(Component text, float x, float y, float z) {
     }
@@ -576,9 +606,9 @@ public final class RtEntities {
         FrameLists lists;
         List<RtAccel.Instance> instances;
         List<RtAccel.PreparedBlas> blas;        // all BLAS ops to record this frame (BUILD + refit UPDATE)
-        List<RtAccel.PreparedBlas> pooledBlas;  // transient one-shot entity BLAS ops → releaseEntityBlas
-        List<RtBuffer> refitScratch;            // per-frame scratch from refit ops → destroy() (AS persists)
-        List<RtBuffer> buffers;                 // transient motion/particle buffers → destroy()
+        List<RtAccel.PreparedBlas> pooledBlas;  // transient one-shot entity BLAS ops →releaseEntityBlas
+        List<RtBuffer> refitScratch;            // per-frame scratch from refit ops →destroy() (AS persists)
+        List<RtBuffer> buffers;                 // transient motion/particle buffers →destroy()
         MotionArena motion;                     // suballocated entity/BE/particle displacement uploads
         long tableBase;
         long geomTableAddr;
@@ -678,6 +708,7 @@ public final class RtEntities {
         // still appear in reflections / shadows / GI (so the player sees themselves in water as others would).
         // In F5 third person it renders fully, like any other entity.
         boolean firstPerson = mc.options.getCameraType().isFirstPerson();
+        boolean lssCollects = RtDeviceBringup.lssEnabled();
         curVerts.clear();
         glowBatches.clear();
         nameTagBatches.clear();
@@ -686,9 +717,21 @@ public final class RtEntities {
         glowCamOffsetX = (float) (cameraState.pos.x - rbx);
         glowCamOffsetY = (float) (cameraState.pos.y - rby);
         glowCamOffsetZ = (float) (cameraState.pos.z - rbz);
+        lssLineSegments.clear();
+        lssBoltAnchors.clear();
         resetPoseStack(entityPoseStack);
         int capturedThisFrame = 0;
         for (Entity entity : level.entitiesForRendering()) {
+            if (lssCollects && entity instanceof LightningBolt bolt) {
+                // Lightning has no body geometry for the ordinary capture: collect the anchor for the
+                // emissive LSS chain pool and skip the rest of the pipeline for it. Checked before the
+                // cap break below, so a strike is never dropped just because the budget ran out.
+                Vec3 p = bolt.getPosition(partial);
+                if (lssBoltAnchors.size() < 4) {
+                    lssBoltAnchors.add(new float[]{(float) p.x, (float) p.y, (float) p.z, entity.getId()});
+                }
+                continue;
+            }
             if (build.full() || capturedThisFrame >= maxOrdinaryEntities()) {
                 break;
             }
@@ -716,11 +759,25 @@ public final class RtEntities {
                 ix = (float) state.x;
                 iy = (float) state.y;
                 iz = (float) state.z;
+                // LSS thin line (RtLssLines): the same vanilla extract already computed the fishing
+                // line's lineOriginOffset delta from the bobber anchor (bobber position + 0.25 up) to
+                // the rod tip. Collect it as a world-space segment; state.x/y/z are camera-relative
+                // and lineOriginOffset is a world-frame delta, so it adds straight onto those.
+                if (lssCollects
+                        && state instanceof FishingHookRenderState hook
+                        && hook.lineOriginOffset != null
+                        && !hook.lineOriginOffset.equals(Vec3.ZERO)) {
+                    addLssLineSegment(
+                            new Vec3(ix + cameraState.pos.x, iy + cameraState.pos.y + 0.25, iz + cameraState.pos.z),
+                            new Vec3(ix + cameraState.pos.x + hook.lineOriginOffset.x,
+                                    iy + cameraState.pos.y + 0.25 + hook.lineOriginOffset.y,
+                                    iz + cameraState.pos.z + hook.lineOriginOffset.z));
+                }
                 // extractEntity already ran EntityRenderer.extractNameTags (shouldShowName, crosshair-look,
-                // distance cutoff, the attachment point) as a normal part of building the render state — no
+                // distance cutoff, the attachment point) as a normal part of building the render state —no
                 // need to reimplement any of that here, just read the result. Name tags billboard to face
-                // the camera every frame (see RtNameTagFeature), so — unlike glow, whose mesh is captured
-                // straight into the SAME rigid entity mesh used for the BLAS — they are never mixed into
+                // the camera every frame (see RtNameTagFeature), so —unlike glow, whose mesh is captured
+                // straight into the SAME rigid entity mesh used for the BLAS —they are never mixed into
                 // `capture`: doing so would make every frame's mesh a non-rigid transform of the last
                 // whenever the camera turns, defeating rigid-reuse/motion-vector fitting for every
                 // name-tagged entity. RtWorldOverlay renders them in a completely separate raster pass.
@@ -747,13 +804,12 @@ public final class RtEntities {
                 resetPoseStack(entityPoseStack);
             }
             if (capture.isEmpty()) {
-                continue; // non-model entity (arrow/etc.) — no body geometry captured
+                continue; // non-model entity (arrow/etc.) —no body geometry captured
             }
             if (glow && !firstPersonSelf) {
-                // Vanilla never draws the local player's own body in first person (no model to outline —
-                // only the held-item hand), so it never shows the Glowing outline on yourself either. Our
+                // Vanilla never draws the local player's own body in first person (no model to outline —                // only the held-item hand), so it never shows the Glowing outline on yourself either. Our
                 // capture still meshes the first-person self (for reflections/shadows/GI), so the glow mask
-                // must explicitly skip it to match — otherwise it'd show an outline vanilla never would.
+                // must explicitly skip it to match —otherwise it'd show an outline vanilla never would.
                 int glowColor = collector.outlineColor();
                 if (glowColor != 0) {
                     glowBatches.add(new GlowEntity(copyTranslatedVertices(capture.verts,
@@ -771,7 +827,7 @@ public final class RtEntities {
             }
             curVerts.put(id, storeEntityPrev(prev, capture.verts, ix, iy, iz));
             // Rigid reuse first: a pose that is a rigid transform of the entity's last-built mesh
-            // re-references that AS through the instance transform — no upload, no refit.
+            // re-references that AS through the instance transform —no upload, no refit.
             boolean reused;
             long reuseStart = RtFrameStats.FRAME.startStage();
             try {
@@ -799,6 +855,35 @@ public final class RtEntities {
         poseStack.setIdentity();
     }
 
+    /** Collect one world-space line segment for {@link dev.comfyfluffy.caustica.rt.RtLssLines}. */
+    private void addLssLineSegment(Vec3 start, Vec3 end) {
+        if (lssLineSegments.size() >= 64) {
+            return;
+        }
+        double dx = end.x - start.x;
+        double dy = end.y - start.y;
+        double dz = end.z - start.z;
+        if (dx * dx + dy * dy + dz * dz < 1.0e-8) {
+            return; // zero-length: a capsule would render as a sphere, not a line
+        }
+        lssLineSegments.add(new float[]{
+                (float) start.x, (float) start.y, (float) start.z,
+                (float) end.x, (float) end.y, (float) end.z});
+    }
+
+    /**
+     * Hand this frame's captured LSS thin-line segments (world space) to the pool. Read-only — the
+     * list is reused and refilled by the next capture, which happens after the pool has consumed it.
+     */
+    public List<float[]> consumeLssLines() {
+        return lssLineSegments;
+    }
+
+    /** Hand this frame's captured lightning bolt anchors (world space + entity id) to the pool. */
+    public List<float[]> consumeLssBolts() {
+        return lssBoltAnchors;
+    }
+
     private static float[] copyTranslatedVertices(FloatArrayList local, float tx, float ty, float tz) {
         float[] placed = new float[local.size()];
         float[] src = local.elements();
@@ -817,7 +902,7 @@ public final class RtEntities {
      * very end, matching {@code level.clip}'s coordinate space; the rebase subtraction happens last.
      *
      * <p>Vanilla draws a translucent "ghost" copy of the tag through walls (see {@code
-     * SubmitNodeCollection.submitNameTag}'s {@code seeThroughNameTags} phase) instead of hiding it — v1
+     * SubmitNodeCollection.submitNameTag}'s {@code seeThroughNameTags} phase) instead of hiding it —v1
      * here just hides occluded tags, a simplification to avoid a second draw/blend mode; revisit if that
      * turns out to look wrong in practice.
      */
@@ -831,7 +916,7 @@ public final class RtEntities {
         double wy = iy + attach.y + 0.5;
         double wz = iz + attach.z;
         // The 5-arg (Vec3,Vec3,Block,Fluid,Entity) overload NPEs on a null entity (it unconditionally builds
-        // an EntityCollisionContext via CollisionContext.of, which requireNonNulls it) — this raycast isn't
+        // an EntityCollisionContext via CollisionContext.of, which requireNonNulls it) —this raycast isn't
         // for any particular entity's own collision shape, so pass an empty CollisionContext directly.
         HitResult hit = level.clip(new ClipContext(cameraState.pos, new Vec3(wx, wy, wz),
                 ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, CollisionContext.empty()));
@@ -912,7 +997,7 @@ public final class RtEntities {
         return out;
     }
 
-    /** Core per-vertex disp builder: {@code (cur − prev) + rebaseShift}, packed vec4/vertex (w = 0). */
+    /** Core per-vertex disp builder: {@code (cur −prev) + rebaseShift}, packed vec4/vertex (w = 0). */
     private static float[] buildDisp(float[] cur, int curSize, float[] prev, float sx, float sy, float sz) {
         int vc = curSize / 3;
         float[] d = new float[vc * 4];
@@ -928,8 +1013,7 @@ public final class RtEntities {
     /**
      * Capture this frame's billboard particles as ONE combined mesh + BLAS (cutout, camera-only receiver),
      * with per-particle motion vectors. We iterate the LIVE {@code Particle} objects (via accessor mixins)
-     * rather than the public packed render state, because only the live objects carry stable identity —
-     * needed to diff each particle's center against last frame for the MV. Each particle is extracted into
+     * rather than the public packed render state, because only the live objects carry stable identity —     * needed to diff each particle's center against last frame for the MV. Each particle is extracted into
      * {@link #particleScratch} (its billboard quad), funneled through {@link #particleCapture} into the
      * shared {@code capture}, and its quad center cached by identity in {@link #particlePrev}. Per-layer
      * texture slot comes from the layer's atlas (block/item/particle) via the bindless registry. One
@@ -979,6 +1063,14 @@ public final class RtEntities {
                     if (!(p instanceof SingleQuadParticle sq)) {
                         continue; // item-pickup / elder-guardian particles aren't billboard quads (skip)
                     }
+                    // LSS precipitation replaces the vanilla rain/snow drop billboards with hardware
+                    // capsule/sphere primitives (see RtPrecipitation); skip the exact drop classes so
+                    // they are not rendered twice. The ground splash is a WaterDropParticle subclass
+                    // and must keep the billboard path, hence the exact-class match.
+                    if (RtPrecipitation.active()
+                            && (p.getClass() == WaterDropParticle.class || p.getClass() == SnowflakeParticle.class)) {
+                        continue;
+                    }
                     if (!frustum.isVisible(p.getBoundingBox())) {
                         continue;
                     }
@@ -999,7 +1091,7 @@ public final class RtEntities {
                     particleCenter(vertBefore, vertAfter, particleCenterScratch);
                     // pointInFrustum wants the world position: rebased center + rebase origin.
                     if (!frustum.pointInFrustum(particleCenterScratch[0] + rbx, particleCenterScratch[1] + rby, particleCenterScratch[2] + rbz)) {
-                        capture.verts.size(vb); // off-screen → truncate this particle back out (clean quad boundary)
+                        capture.verts.size(vb); // off-screen →truncate this particle back out (clean quad boundary)
                         capture.idx.size(ib);
                         capture.uvList.size(ub);
                         capture.prim.size(prb);
@@ -1028,7 +1120,7 @@ public final class RtEntities {
                 -1, PARTICLE_BIT, PARTICLE_MASK, IDENTITY); // one combined mesh, per-particle MV
     }
 
-    /** Average (rebase-space) position of a captured particle's verts — approximates the particle center. */
+    /** Average (rebase-space) position of a captured particle's verts —approximates the particle center. */
     private void particleCenter(int vertBefore, int vertAfter, float[] out) {
         float[] v = capture.verts.elements();
         float cx = 0f, cy = 0f, cz = 0f;
@@ -1051,7 +1143,7 @@ public final class RtEntities {
     private void appendParticleMv(Particle p, float[] center, int vertBefore, int vertAfter,
                                   int rbx, int rby, int rbz, IdentityHashMap<Particle, ParticlePrev> cur) {
         ParticlePrev prev = particlePrev.remove(p);
-        // World displacement = (curCenter − prevCenter) + (rebaseCur − rebasePrev). New particle ⇒ 0 (no MV).
+        // World displacement = (curCenter −prevCenter) + (rebaseCur −rebasePrev). New particle ⇒0 (no MV).
         float dx = prev == null ? 0f : (center[0] - prev.cx) + (rbx - prev.rbx);
         float dy = prev == null ? 0f : (center[1] - prev.cy) + (rby - prev.rby);
         float dz = prev == null ? 0f : (center[2] - prev.cz) + (rbz - prev.rbz);
@@ -1069,12 +1161,12 @@ public final class RtEntities {
     }
 
     /**
-     * Capture block entities (chests, signs, …). Each BE keeps a cached mesh + BLAS keyed by BlockPos.
+     * Capture block entities (chests, signs, …. Each BE keeps a cached mesh + BLAS keyed by BlockPos.
      * Every frame the BE is re-meshed (cheap) and its mesh hashed; the expensive BLAS is rebuilt only when
-     * the mesh actually changed — so static BEs cost no GPU work while animating ones (chest lid, spawner,
+     * the mesh actually changed —so static BEs cost no GPU work while animating ones (chest lid, spawner,
      * …) rebuild every frame and stay smooth. New/changed rebuilds are capped at {@link
      * #BE_BUILDS_PER_FRAME} per frame so a burst of newly loaded chunks can't stall; over-budget BEs keep
-     * their last geometry / pop in over later frames. Captured block-local → placed by a translate-only
+     * their last geometry / pop in over later frames. Captured block-local →placed by a translate-only
      * instance transform; static, so the MV is 0.
      */
     private void captureBlockEntities(RtContext ctx, FrameBuild build, Minecraft mc, ClientLevel level, float partial, int rbx, int rby, int rbz) {
@@ -1133,7 +1225,7 @@ public final class RtEntities {
                 return; // off-screen-only (beacon/end-gateway), distance-culled, or no renderer
             }
             collector.begin(capture, false);
-            // Identity pose ⇒ block-local mesh; world placement is the per-frame instance transform in emitBe.
+            // Identity pose ⇒block-local mesh; world placement is the per-frame instance transform in emitBe.
             resetPoseStack(blockEntityPoseStack);
             beDispatcher.submit(state, blockEntityPoseStack, collector, cameraState);
         } catch (Throwable t) {
@@ -1153,7 +1245,7 @@ public final class RtEntities {
         long hash = meshHash();
         float[] disp = null; // static unless the mesh changed this frame (chest lid / spawner animation)
         if (entry == null || entry.meshHash != hash) {
-            // Geometry changed (or new BE) → rebuild, but only within this frame's budget. Over budget: keep
+            // Geometry changed (or new BE) →rebuild, but only within this frame's budget. Over budget: keep
             // showing the previous geometry; a brand-new BE simply pops in over the next frames.
             if (beBuildsThisFrame >= beBuildsPerFrame()) {
                 if (entry != null) {
@@ -1161,7 +1253,7 @@ public final class RtEntities {
                 }
                 return;
             }
-            // Per-vertex MV from the previous build's block-local mesh (same vertex count ⇒ pairable).
+            // Per-vertex MV from the previous build's block-local mesh (same vertex count ⇒pairable).
             // The BE itself doesn't move, so the world displacement is the pure local delta.
             if (entry != null && entry.prevVerts != null && entry.prevVerts.length == capture.verts.size()) {
                 disp = buildDisp(capture.verts.elements(), capture.verts.size(), entry.prevVerts, 0f, 0f, 0f);
@@ -1262,14 +1354,14 @@ public final class RtEntities {
         }
         beginBuildIfNeeded(ctx, build);
         // disp is non-null only for a BE whose mesh changed this frame (chest lid / spawner); a static BE
-        // passes null ⇒ dispAddr 0 ⇒ no MV. The disp buffer is a per-frame transient, so a BE that stops
+        // passes null ⇒dispAddr 0 ⇒no MV. The disp buffer is a per-frame transient, so a BE that stops
         // animating reverts to MV 0 next frame.
         long dispAddr = uploadDisp(ctx, build, disp);
         writeTableEntry(build, e.primAddr, e.indexAddr, e.uvAddr, dispAddr, 0f, 0f, 0f, e.bucketTris);
-        // Block-local mesh placed by a translate-only instance transform (blockPos − rebase), like terrain.
+        // Block-local mesh placed by a translate-only instance transform (blockPos −rebase), like terrain.
         float[] xform = {1, 0, 0, e.bx - rbx, 0, 1, 0, e.by - rby, 0, 0, 1, e.bz - rbz};
         build.instances.add(new RtAccel.Instance(xform, e.accel.deviceAddress,
-                ENTITY_BIT | (build.count & 0x7FFFFF), 0xFF, RtAccel.SBT_ENTITY_OFFSET));
+                ENTITY_BIT | (build.count & 0x7FFFFF), MASK_ALL, RtAccel.SBT_ENTITY_OFFSET));
         build.count++;
         build.lists.usedBlockEntities.add(e);
         build.logicalCount++;
@@ -1288,7 +1380,7 @@ public final class RtEntities {
         RtFrameStats.FRAME.count("entityBlockEntityRetirements", 1);
     }
 
-    /** Drop cached block entities not seen (in window) within the last KEEP_FRAMES frames — unloaded/out of view. */
+    /** Drop cached block entities not seen (in window) within the last KEEP_FRAMES frames —unloaded/out of view. */
     private void evictStaleBes(RtContext ctx) {
         if (beCache.isEmpty()) {
             return;
@@ -1358,8 +1450,7 @@ public final class RtEntities {
     /**
      * Rigid-reuse fast path: if the current local-space {@link #capture} is identical to, or a rigid yaw
      * transform of, the mesh this entity's AS was last built from, emit a geometry-table entry pointing at
-     * the cached shading buffers and a TLAS instance carrying the fitted transform over the cached AS —
-     * skipping the 4 mesh uploads and the BLAS refit. Covers still mobs, item frames, armor stands, and
+     * the cached shading buffers and a TLAS instance carrying the fitted transform over the cached AS —     * skipping the 4 mesh uploads and the BLAS refit. Covers still mobs, item frames, armor stands, and
      * spinning/bobbing dropped items. The hit shader rotates prim normals / TBN by the instance transform,
      * so rotated instances shade correctly. Motion vectors are untouched: {@code motion} was already
      * computed against last frame's capture (a rotating pose gets its per-vertex disp buffer as usual).
@@ -1420,20 +1511,20 @@ public final class RtEntities {
                 motion.dispAddr, motion.rigidX, motion.rigidY, motion.rigidZ, ea.refBucketTris);
         build.instances.add(new RtAccel.Instance(placeTransform(localTransform, placeX, placeY, placeZ),
                 ea.refAccel.deviceAddress,
-                ENTITY_BIT | (build.count & 0x3FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
+                ENTITY_BIT | (build.count & 0x1FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
         build.count++;
         RtFrameStats.FRAME.count("entityReuse", 1);
         return true;
     }
 
     /**
-     * Fit {@code cur ≈ R_yaw·ref + t} in entity-local space. Exact local equality is handled before this
+     * Fit {@code cur ≈R_yaw·ref + t} in entity-local space. Exact local equality is handled before this
      * method; this slower centroid/yaw fit covers dropped-item spin and minecarts. Pitch/roll and skeletal
      * deformation take the full path.
      */
     private static float[] fitYawTransform(float[] ref, float[] cur, int vc) {
         // Centroid-align, then the least-squares rotation angle about Y for
-        // x' = x·cos + z·sin, z' = −x·sin + z·cos is atan2(Σ(cx·rz − cz·rx), Σ(cx·rx + cz·rz)).
+        // x' = x·cos + z·sin, z' = −x·sin + z·cos is atan2(Σ(cx·rz −cz·rx), Σ(cx·rx + cz·rz)).
         float crx = 0f, cry = 0f, crz = 0f, ccx = 0f, ccy = 0f, ccz = 0f;
         for (int i = 0; i < vc; i++) {
             crx += ref[i * 3];
@@ -1464,7 +1555,7 @@ public final class RtEntities {
                 return null;
             }
         }
-        // p_out = R·(p − cr) + cc  ⇒  t = cc − R·cr.
+        // p_out = R·(p −cr) + cc  ⇒ t = cc −R·cr.
         float rcx = crx * cos + crz * sin;
         float rcz = -crx * sin + crz * cos;
         return new float[] {
@@ -1498,7 +1589,7 @@ public final class RtEntities {
 
     /**
      * FNV-1a over the capture's shading data that must match for AS reuse: UVs plus each prim record's
-     * emission/tint/material lanes. Prim NORMALS are deliberately excluded — they rotate with the pose,
+     * emission/tint/material lanes. Prim NORMALS are deliberately excluded —they rotate with the pose,
      * and the hit shader re-rotates the cached ones via the instance transform.
      */
     private long shadeHash() {
@@ -1524,8 +1615,8 @@ public final class RtEntities {
 
     /**
      * Upload the current {@link #capture} as a per-object mesh + BLAS, add its instance + geom-table entry.
-     * {@code entityId} ≥ 0 → refit path (persistent updatable AS keyed by id); {@code < 0} (refit disabled)
-     * → transient one-shot full BUILD. Used by the animated-entity pass; block entities use {@link #buildBe}.
+     * {@code entityId} ≥0 →refit path (persistent updatable AS keyed by id); {@code < 0} (refit disabled)
+     * →transient one-shot full BUILD. Used by the animated-entity pass; block entities use {@link #buildBe}.
      */
     private void appendCapture(RtContext ctx, FrameBuild build, float[] disp, int entityId, int instanceBit, int mask) {
         beginBuildIfNeeded(ctx, build);
@@ -1574,7 +1665,7 @@ public final class RtEntities {
                 motion.rigidX, motion.rigidY, motion.rigidZ, packed.bucketTris());
 
         build.instances.add(new RtAccel.Instance(instanceTransform, blas.accel.deviceAddress,
-                instanceBit | (build.count & 0x3FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
+                instanceBit | (build.count & 0x1FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
         build.buffers.add(geometry);
         build.count++;
     }
@@ -1651,7 +1742,7 @@ public final class RtEntities {
         writeTableEntry(build, primAddr, indexAddr, uvAddr, motion.dispAddr,
                 motion.rigidX, motion.rigidY, motion.rigidZ, packed.bucketTris());
         build.instances.add(new RtAccel.Instance(instanceTransform, accel.deviceAddress,
-                instanceBit | (build.count & 0x3FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
+                instanceBit | (build.count & 0x1FFFFF), mask, RtAccel.SBT_ENTITY_OFFSET));
 
         EntityAccel ea = slot.owner;
         clearRefGeometry(ea);
@@ -1924,7 +2015,7 @@ public final class RtEntities {
         cameraState.viewRotationMatrix.set(viewRotation);
         // viewRotation is the world->view rotation (mvCurProjView = frameProjection * frameViewRotation);
         // vanilla's Camera.rotation() (what CameraRenderState.orientation actually holds, per Camera.java
-        // "cameraState.orientation.set(this.rotation())") is the INVERSE of that — view->world, i.e. the
+        // "cameraState.orientation.set(this.rotation())") is the INVERSE of that —view->world, i.e. the
         // camera's own facing direction, used to billboard world-space quads (name tags) to face the
         // camera. A pure rotation's inverse is its conjugate. Nothing consumed this field before
         // RtNameTagFeature; a plain setFromUnnormalized(viewRotation) here would billboard backwards.

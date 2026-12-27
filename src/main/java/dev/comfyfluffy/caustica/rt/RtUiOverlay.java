@@ -15,6 +15,7 @@ import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BindGroupLayouts;
@@ -59,6 +60,13 @@ public final class RtUiOverlay {
     private static boolean usedThisFrame;
     private static boolean compositeFailed;
     private static boolean outputRedirectActive;
+    // Real main target the redirects apply to (set by begin*Redirect). Passes/mod calls that reference
+    // some *other* target (e.g. a mod temporarily swapping GameRenderer.mainRenderTarget for its own
+    // offscreen FBO) must be left alone.
+    private static RenderTarget redirectSource;
+    // True during the GUI window (GameRenderer.render around GuiRenderer.render): GameRenderer.mainRenderTarget()
+    // is rewritten to the overlay so mods drawing HUD straight onto the main target land in the overlay.
+    private static boolean guiTargetRedirectActive;
     // The overlay is cleared once per frame, before the first thing that renders into it (RT world overlays,
     // the hand/screen-effects redirects in HDR mode, or the GUI). Reset at the start of GameRenderer.render
     // via beginFrame().
@@ -140,6 +148,9 @@ public final class RtUiOverlay {
     /** Reset the per-frame clear latch. Called at the start of {@code GameRenderer.render} (every frame). */
     public static void beginFrame() {
         overlayClearedThisFrame = false;
+        outputRedirectActive = false;
+        guiTargetRedirectActive = false;
+        redirectSource = null;
     }
 
     /**
@@ -172,11 +183,54 @@ public final class RtUiOverlay {
      */
     public static void beginOutputRedirect(RenderTarget main) {
         prepare(main);
+        redirectSource = main;
         outputRedirectActive = true;
     }
 
     public static void endOutputRedirect() {
         outputRedirectActive = false;
+        guiTargetRedirectActive = false;
+        redirectSource = null;
+    }
+
+    /**
+     * GUI-phase redirect: prepares the overlay and redirects both the render passes built from the main
+     * target and {@code GameRenderer.mainRenderTarget()} calls to the overlay until {@link #endGuiRedirect()}.
+     */
+    public static void beginGuiRedirect(RenderTarget main) {
+        prepare(main);
+        redirectSource = main;
+        outputRedirectActive = true;
+        guiTargetRedirectActive = true;
+    }
+
+    public static void endGuiRedirect() {
+        guiTargetRedirectActive = false;
+        outputRedirectActive = false;
+        redirectSource = null;
+    }
+
+    /**
+     * Rewrites {@code GameRenderer.mainRenderTarget()} during the GUI redirect. Only the real main target is
+     * replaced: if a mod temporarily swapped the field for its own offscreen FBO (Xaero's minimap does this
+     * via reflection while rendering its map target), {@code original} differs from {@link #redirectSource}
+     * and is returned untouched. Unconditionally returning the overlay here renders such mod FBOs into the
+     * full-screen overlay instead, which shows up as a misplaced/stretched minimap.
+     */
+    public static RenderTarget redirectMainTarget(RenderTarget original) {
+        if (!guiTargetRedirectActive || overlay == null || original == null || original != redirectSource) {
+            return original;
+        }
+        return overlay;
+    }
+
+    /** Whether {@code view} is the main target's color or depth view (a pass that should be retargeted). */
+    public static boolean isRedirectSource(GpuTextureView view) {
+        if (!outputRedirectActive || redirectSource == null || view == null) {
+            return false;
+        }
+        var texture = view.texture();
+        return texture == redirectSource.getColorTexture() || texture == redirectSource.getDepthTexture();
     }
 
     /** The overlay target that active hand/screen-effect render passes should target, or null. */
@@ -231,6 +285,8 @@ public final class RtUiOverlay {
 
     public static void destroy() {
         outputRedirectActive = false;
+        guiTargetRedirectActive = false;
+        redirectSource = null;
         usedThisFrame = false;
         overlayClearedThisFrame = false;
         if (overlay != null) {

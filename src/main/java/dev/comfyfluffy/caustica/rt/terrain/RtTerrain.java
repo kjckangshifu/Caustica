@@ -13,6 +13,7 @@ import dev.comfyfluffy.caustica.rt.RtDeviceBringup;
 import dev.comfyfluffy.caustica.rt.RtFrameStats;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor;
 import dev.comfyfluffy.caustica.rt.RtGpuExecutor.GraphicsUse;
+import dev.comfyfluffy.caustica.rt.RtGpuExecutor.GraphicsUseWaiter;
 import dev.comfyfluffy.caustica.rt.accel.RtAccel;
 import dev.comfyfluffy.caustica.rt.accel.RtBuffer;
 import dev.comfyfluffy.caustica.rt.material.RtMaterialRegistry;
@@ -65,8 +66,11 @@ import dev.comfyfluffy.caustica.rt.terrain.RtTerrainMesher.CpuSection;
 import dev.comfyfluffy.caustica.rt.terrain.RtTerrainMesher.PackedSection;
 import dev.comfyfluffy.caustica.rt.terrain.RtTerrainMesher.WorkerTessState;
 import dev.comfyfluffy.caustica.rt.terrain.RtSectionBuilder.PreparedSection;
+import dev.comfyfluffy.caustica.rt.terrain.RtSectionBuilder.PreparedWind;
 import dev.comfyfluffy.caustica.rt.terrain.RtSectionTable.Generation;
 import dev.comfyfluffy.caustica.rt.terrain.RtSectionTable.SectionGeom;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkCommandBuffer;
 /**
  * Per-section terrain residency synced to vanilla's loaded chunks. A singleton manager
  * keeps a map of resident 16³ sections. The 20 TPS tick maintains the desired window around the player
@@ -110,6 +114,11 @@ public final class RtTerrain {
     }
 
     private static final int SECTION_ENTRY_BYTES = 32; // {u64 primAddr, u64 uvAddr, u32 triBase[4]}
+    // Matches RtComposite.WATER_ANCHOR_MASK: wind and water share the same world-pinned wave domain.
+    private static final int WIND_ANCHOR_MASK = 4095;
+    // Horizontal section-center radius that can still contain a vertex inside RtWind.FADE_END (half-diagonal
+    // of a 16-block column is ~11.3, rounded up).
+    private static final double WIND_SECTION_RADIUS = RtWind.FADE_END + 16.0;
     private static final long NO_TESS_TOKEN = Long.MIN_VALUE;
     private static final int NO_MISSING_INDEX = -1;
     private static final long NO_DIRTY_GROUP = 0L;
@@ -131,6 +140,8 @@ public final class RtTerrain {
     private static final RtTerrain INSTANCE = new RtTerrain();
 
     private final Long2ObjectOpenHashMap<SectionGeom> resident = new Long2ObjectOpenHashMap<>();
+    /** Published sections that own a wind BLAS ring, so per-frame wind updates skip static sections. */
+    private final Long2ObjectOpenHashMap<SectionGeom> windResident = new Long2ObjectOpenHashMap<>();
     // Persistent palette snapshots for tessellation regions (render-thread only); invalidated on dirty
     // sections, column unload/window-leave, and full clears.
     private final RtSectionSnapshots snapshots = new RtSectionSnapshots();
@@ -316,6 +327,67 @@ public final class RtTerrain {
      */
     public static void frame(RtContext ctx) {
         if (RtMaterialRegistry.INSTANCE.isReady()) INSTANCE.frameStream(ctx);
+    }
+
+    /**
+     * Deform nearby wind sections' real vertices with the CPU mirror of wind.slang and record in-place BLAS
+     * refits into {@code cmd}. Each section rotates through its {@link RtSectionBuilder#WIND_RING} slots,
+     * waiting for that slot's previous graphics use before rewriting it, and updates its wind TLAS instance
+     * to the chosen slot's BLAS address. Sections leaving the update radius (or wind disabled) refit once
+     * back to their static pose. Returns true when at least one refit was recorded.
+     */
+    public boolean recordWindFrame(RtContext ctx, VkCommandBuffer cmd, GraphicsUse graphicsUse,
+                                   GraphicsUseWaiter waiter, double camWorldX, double camWorldZ,
+                                   float time, float strength, float speed) {
+        if (windResident.isEmpty()) {
+            return false;
+        }
+        boolean recorded = false;
+        int baseX = blockX;
+        int baseY = blockY;
+        int baseZ = blockZ;
+        float anchorX = baseX & WIND_ANCHOR_MASK;
+        float anchorZ = baseZ & WIND_ANCHOR_MASK;
+        float camRX = (float) (camWorldX - baseX);
+        float camRZ = (float) (camWorldZ - baseZ);
+        for (SectionGeom g : windResident.values()) {
+            RtSectionTable.WindState ws = g.windState;
+            if (ws == null) {
+                continue;
+            }
+            double dx = (g.sx + 8.0) - camWorldX;
+            double dz = (g.sz + 8.0) - camWorldZ;
+            boolean inRange = dx * dx + dz * dz <= WIND_SECTION_RADIUS * WIND_SECTION_RADIUS;
+            if (!inRange && !ws.displaced) {
+                continue;
+            }
+            PreparedWind wind = g.wind;
+            boolean displaced = RtWind.displace(wind.basePositions, wind.vertexFlags,
+                    wind.vertexSlope, wind.vertexIntercept, wind.vertCount,
+                    g.sx - baseX, g.sy - baseY, g.sz - baseZ, baseY,
+                    anchorX, anchorZ, camRX, camRZ,
+                    time, inRange ? strength : 0f, speed, ws.scratch);
+            if (!displaced && !ws.displaced) {
+                continue;
+            }
+            int slot = (ws.ringSlot + 1) % ws.slotUse.length;
+            ws.ringSlot = slot;
+            waiter.await(ws.slotUse[slot]);
+            RtBuffer positions = wind.positionBuffers[slot];
+            int floats = wind.vertCount * 3;
+            MemoryUtil.memFloatBuffer(positions.mapped, floats).put(ws.scratch, 0, floats);
+            positions.flush(0L, (long) floats * Float.BYTES);
+            RtAccel.PreparedBlas refit = RtAccel.refitTerrainUpdate(wind.accels[slot], wind.updateScratch[slot],
+                    positions.deviceAddress, wind.indices.deviceAddress, wind.vertCount, wind.bucketTris,
+                    "wind section " + g.sx + "," + g.sy + "," + g.sz + " slot " + slot);
+            RtAccel.recordBlasBuilds(ctx, cmd, List.of(refit));
+            ws.currentBlasAddress = wind.accels[slot].deviceAddress;
+            ws.displaced = displaced;
+            table.instanceList.set(g.windInstanceIndex, table.windInstanceFor(g, baseX, baseY, baseZ));
+            ws.slotUse[slot].mark(graphicsUse);
+            recorded = true;
+        }
+        return recorded;
     }
 
     public static void shutdown(RtContext ctx) {
@@ -1133,16 +1205,24 @@ public final class RtTerrain {
         }
     }
 
-    /** Build a terrain BLAS and optionally compact-copy it before publication. */
+    /** Build a terrain BLAS (plus any wind ring BLASes) and optionally compact-copy the main BLAS. */
     private void submitTerrainBuild(RtContext ctx, SectionTask task, PreparedSection prepared) {
+        List<RtAccel.PreparedBlas> ops = new ArrayList<>(prepared.windBuildOps());
+        if (prepared.blas() != null) {
+            ops.add(0, prepared.blas());
+        }
         ctx.gpuExecutor().submit(
                 () -> !isTaskCurrent(task),
                 cmd -> {
                     RtSectionBuilder.recordUpload(cmd, prepared);
-                    RtAccel.recordBlasBuilds(ctx, cmd, List.of(prepared.blas()));
+                    if (!ops.isEmpty()) {
+                        RtAccel.recordBlasBuilds(ctx, cmd, ops);
+                    }
                 },
                 () -> {
-                    RtAccel.freeBlasScratch(List.of(prepared.blas()));
+                    if (!ops.isEmpty()) {
+                        RtAccel.freeBlasScratch(ops);
+                    }
                     prepared.releaseUpload();
                 },
                 (build, failure) -> {
@@ -1154,7 +1234,7 @@ public final class RtTerrain {
                         completeTask(task, prepared, build, null);
                         return;
                     }
-                    if (prepared.blas().requestsCompaction()) {
+                    if (prepared.blas() != null && prepared.blas().requestsCompaction()) {
                         submitTerrainCompaction(ctx, task, prepared, build);
                     } else {
                         prepared.releaseBuildInputs();
@@ -1487,6 +1567,7 @@ public final class RtTerrain {
             boolean removesPublishedLights = current == g && hasLights(g.lights);
             int removedLightSlot = removesPublishedLights ? g.slot : -1;
             table.removePublished(resident, published, g);
+            windResident.remove(g.key);
             lightsChanged |= removesPublishedLights;
             if (removedLightSlot >= 0) lightSections.remove(removedLightSlot);
         }
@@ -1503,7 +1584,8 @@ public final class RtTerrain {
 
         for (PreparedSection ps : prepared) {
             SectionGeom g = new SectionGeom(ps.key(), ps.uvs(), ps.material(),
-                    ps.blas().accel, ps.triBase(), ps.sx(), ps.sy(), ps.sz(), ps.lights());
+                    ps.blas() != null ? ps.blas().accel : null, ps.triBase(), ps.sx(), ps.sy(), ps.sz(),
+                    ps.lights(), ps.wind());
             if (!desired.contains(ps.key())) {
                 // Left the window while its batched BLAS build was in flight (window sync keeps running
                 // during builds). Never published — retire the fresh, unreferenced geometry.
@@ -1511,26 +1593,60 @@ public final class RtTerrain {
                 continue;
             }
             SectionGeom prev = resident.get(ps.key());
+            boolean hasMain = ps.blas() != null;
+            boolean hasWind = ps.wind() != null;
+            boolean reuseMainSlot = hasMain && prev != null && prev.slot >= 0;
+            boolean reuseMainInstance = hasMain && prev != null && prev.instanceIndex >= 0;
+            boolean reuseWindSlot = hasWind && prev != null && prev.windSlot >= 0;
+            boolean reuseWindInstance = hasWind && prev != null && prev.windInstanceIndex >= 0;
+            if (prev != null) {
+                if (!hasMain) {
+                    table.releaseSlot(prev, false);
+                    table.removeInstanceEntry(prev, prev.instanceIndex, false);
+                }
+                if (!hasWind) {
+                    table.releaseSlot(prev, true);
+                    table.removeInstanceEntry(prev, prev.windInstanceIndex, true);
+                }
+            }
             boolean sectionLightsChanged = !sameLightRecords(prev != null ? prev.lights : null, g.lights);
             lightsChanged |= sectionLightsChanged;
-            if (prev != null && prev.slot >= 0) {
-                g.slot = prev.slot;
-                g.instanceIndex = prev.instanceIndex;
+            if (hasMain) {
+                g.slot = reuseMainSlot ? prev.slot : table.allocateSlot();
                 table.slots.set(g.slot, g);
-                resident.put(ps.key(), g);
+                if (reuseMainInstance) {
+                    g.instanceIndex = prev.instanceIndex;
+                    table.instanceList.set(g.instanceIndex, table.instanceFor(g, baseX, baseY, baseZ));
+                } else {
+                    g.instanceIndex = table.instanceList.size();
+                    table.instanceList.add(table.instanceFor(g, baseX, baseY, baseZ));
+                }
                 table.write(g);
-                table.instanceList.set(g.instanceIndex, table.instanceFor(g, baseX, baseY, baseZ));
-                retire(ctx, lastGraphicsUse, List.of(prev));
+            }
+            if (hasWind) {
+                g.windSlot = reuseWindSlot ? prev.windSlot : table.allocateSlot();
+                table.slots.set(g.windSlot, g);
+                if (reuseWindInstance) {
+                    g.windInstanceIndex = prev.windInstanceIndex;
+                    table.instanceList.set(g.windInstanceIndex,
+                            table.windInstanceFor(g, baseX, baseY, baseZ));
+                } else {
+                    g.windInstanceIndex = table.instanceList.size();
+                    table.instanceList.add(table.windInstanceFor(g, baseX, baseY, baseZ));
+                }
+                table.writeWind(g);
+            }
+            resident.put(ps.key(), g);
+            if (hasWind) {
+                windResident.put(ps.key(), g);
             } else {
-                g.slot = table.allocateSlot();
-                g.instanceIndex = table.instanceList.size();
-                table.slots.set(g.slot, g);
-                resident.put(ps.key(), g);
-                table.write(g);
-                table.instanceList.add(table.instanceFor(g, baseX, baseY, baseZ));
+                windResident.remove(ps.key());
             }
             if (sectionLightsChanged || prev == null) updateLightSection(g);
             published.add(ps.key());
+            if (prev != null) {
+                retire(ctx, lastGraphicsUse, List.of(prev));
+            }
         }
         table.flushWrites();
 
@@ -1544,6 +1660,7 @@ public final class RtTerrain {
             table.slots.clear();
             table.instanceList.clear();
             table.instances = null;
+            windResident.clear();
             lightSections.clear();
             published.clear();
             // The instance list + slot registry were just reset, but evicted geometry can still be waiting
@@ -1554,11 +1671,15 @@ public final class RtTerrain {
             for (SectionGeom g : this.removed) {
                 g.instanceIndex = -1;
                 g.slot = -1;
+                g.windInstanceIndex = -1;
+                g.windSlot = -1;
             }
             for (DirtyGroup group : dirtyGroups.values()) {
                 for (SectionGeom g : group.removed) {
                     g.instanceIndex = -1;
                     g.slot = -1;
+                    g.windInstanceIndex = -1;
+                    g.windSlot = -1;
                 }
             }
             // Zero resident sections (e.g. every section just evicted on a respawn) is a transient
@@ -1574,7 +1695,7 @@ public final class RtTerrain {
             for (int i = 0, n = table.instanceList.size(); i < n; i++) {
                 RtAccel.Instance inst = table.instanceList.get(i);
                 SectionGeom g = table.slots.get(inst.customIndex());
-                table.instanceList.set(i, table.instanceFor(g, baseX, baseY, baseZ));
+                table.instanceList.set(i, table.rebaseInstance(inst, g, baseX, baseY, baseZ));
             }
             blockX = rbx;
             blockY = rby;
@@ -1702,6 +1823,7 @@ public final class RtTerrain {
         windowValid = false;
         lightGrid.destroyAfterDeviceIdle();
         lightSections.clear();
+        windResident.clear();
         lightHierarchyDirty = false;
         lastLightHierarchyRequestNanos = 0L;
         if (resident.isEmpty() && table.buffer == null && removed.isEmpty() && prepared.isEmpty()) {
@@ -1728,6 +1850,7 @@ public final class RtTerrain {
         table.slots.clear();
         table.instanceList.clear();
         lightSections.clear();
+        windResident.clear();
         for (SectionGeom g : resident.values()) {
             g.destroy();
         }
@@ -1809,6 +1932,7 @@ public final class RtTerrain {
         table.instanceList.clear();
         table.instances = null;
         lightSections.clear();
+        windResident.clear();
         lightHierarchyDirty = false;
         lastLightHierarchyRequestNanos = 0L;
 

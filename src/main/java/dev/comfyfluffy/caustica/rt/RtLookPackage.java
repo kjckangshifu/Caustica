@@ -1,5 +1,6 @@
 package dev.comfyfluffy.caustica.rt;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -25,8 +26,10 @@ public record RtLookPackage(
         String lmtResource,
         Bloom bloom,
         Lighting lighting,
-        Sky sky) {
-    public static final int SCHEMA_VERSION = 4;
+        Sky sky,
+        Grade grade,
+        Atmosphere atmosphere) {
+    public static final int SCHEMA_VERSION = 5;
     /** Mirrors RtBloomPipeline.MAX_LEVELS; validated here so a bad package fails at load, not at resize. */
     private static final int MAX_BLOOM_LEVELS = 8;
     public static final String DEFAULT_ID = "default";
@@ -136,8 +139,38 @@ public record RtLookPackage(
         requireRange(sky.horizonSoftenDegrees(), 0.0f, 90.0f,
                 jsonResource, "sky.horizonSoftenDegrees");
 
+        JsonObject gradeJson = requiredObject(root, "grade");
+        Color3 shadowTint = color3(gradeJson, "shadowTint", jsonResource, "grade");
+        Color3 highlightTint = color3(gradeJson, "highlightTint", jsonResource, "grade");
+        Grade grade = new Grade(
+                requiredFinite(gradeJson, "contrast"),
+                requiredFinite(gradeJson, "saturation"),
+                shadowTint,
+                highlightTint,
+                requiredFinite(gradeJson, "vignette"));
+        requireRange(grade.contrast(), 0.2f, 2.0f, jsonResource, "grade.contrast");
+        requireRange(grade.saturation(), 0.0f, 2.0f, jsonResource, "grade.saturation");
+        requireRange(grade.vignette(), 0.0f, 1.0f, jsonResource, "grade.vignette");
+
+        JsonObject atmosphereJson = requiredObject(root, "atmosphere");
+        Atmosphere atmosphere = new Atmosphere(
+                nonNegative(atmosphereJson, "density", jsonResource, "atmosphere"),
+                positive(atmosphereJson, "scaleHeight", jsonResource, "atmosphere"),
+                color3(atmosphereJson, "albedo", jsonResource, "atmosphere"),
+                requiredFinite(atmosphereJson, "anisotropy"),
+                nonNegative(atmosphereJson, "sunScatter", jsonResource, "atmosphere"),
+                nonNegative(atmosphereJson, "skyScatter", jsonResource, "atmosphere"),
+                nonNegative(atmosphereJson, "shaftVisibility", jsonResource, "atmosphere"));
+        requireRange(atmosphere.density(), 0.0f, 0.05f, jsonResource, "atmosphere.density");
+        requireRange(atmosphere.scaleHeight(), 1.0f, 512.0f, jsonResource, "atmosphere.scaleHeight");
+        requireRange(atmosphere.anisotropy(), -0.95f, 0.95f, jsonResource, "atmosphere.anisotropy");
+        requireRange(atmosphere.sunScatter(), 0.0f, 4.0f, jsonResource, "atmosphere.sunScatter");
+        requireRange(atmosphere.skyScatter(), 0.0f, 4.0f, jsonResource, "atmosphere.skyScatter");
+        requireRange(atmosphere.shaftVisibility(), 0.0f, 1.0f, jsonResource,
+                "atmosphere.shaftVisibility");
+
         return new RtLookPackage(schemaVersion, id, packageVersion, exposure, lmtResource, bloom,
-                lighting, sky);
+                lighting, sky, grade, atmosphere);
     }
 
     private static RtLookPackage load(String resource) {
@@ -226,6 +259,35 @@ public record RtLookPackage(
         }
     }
 
+    /** A three-component colour authored as an RGB array in transport (ACEScg) or multiplicative space. */
+    private static Color3 color3(JsonObject object, String name, String resource, String section) {
+        JsonElement element = object.get(name);
+        if (element == null || !element.isJsonArray()) {
+            throw new IllegalArgumentException(resource + ": " + section + "." + name
+                    + " must be an RGB array");
+        }
+        JsonArray array = element.getAsJsonArray();
+        if (array.size() != 3) {
+            throw new IllegalArgumentException(resource + ": " + section + "." + name
+                    + " must contain exactly three numbers");
+        }
+        float[] values = new float[3];
+        for (int i = 0; i < 3; i++) {
+            JsonElement channel = array.get(i);
+            if (channel == null || !channel.isJsonPrimitive() || !channel.getAsJsonPrimitive().isNumber()) {
+                throw new IllegalArgumentException(resource + ": " + section + "." + name
+                        + " contains a non-number");
+            }
+            float value = channel.getAsFloat();
+            if (!Float.isFinite(value) || value < 0.0f || value > 2.0f) {
+                throw new IllegalArgumentException(resource + ": " + section + "." + name
+                        + " channels must be in [0,2]");
+            }
+            values[i] = value;
+        }
+        return new Color3(values[0], values[1], values[2]);
+    }
+
     private static void validateCurve(String spec, String resource) {
         String[] points = spec.split(",");
         if (points.length != 4) {
@@ -310,5 +372,41 @@ public record RtLookPackage(
              * without this the horizon reads as a hard grey line. Zero restores the hard ground.
              */
             float horizonSoftenDegrees) {
+    }
+
+    /** Linear three-channel colour in the authored look space. */
+    public record Color3(float r, float g, float b) {
+    }
+
+    /**
+     * Photographic grade applied to the exposed scene-linear image before the scene-referred look.
+     * {@code contrast} is a power curve around 18% grey, {@code saturation} is a luma-preserving scale,
+     * the tints multiply shadows and highlights respectively (1,1,1 is neutral), and {@code vignette} is
+     * the lens falloff applied over the full frame.
+     */
+    public record Grade(
+            float contrast,
+            float saturation,
+            Color3 shadowTint,
+            Color3 highlightTint,
+            float vignette) {
+    }
+
+    /**
+     * Analytic exponential height fog evaluated along the primary camera ray. {@code density} is the
+     * extinction per block at sea level, {@code scaleHeight} the e-folding height in blocks, and
+     * {@code albedo} the single-scattering albedo tint. {@code sunScatter} scales the Henyey-Greenstein
+     * single-scattered direct light, {@code skyScatter} scales the ambient sky-radiance term, and
+     * {@code shaftVisibility} is how strongly a shadow sample along the ray occludes the direct term
+     * (light shafts). Zero density disables the effect.
+     */
+    public record Atmosphere(
+            float density,
+            float scaleHeight,
+            Color3 albedo,
+            float anisotropy,
+            float sunScatter,
+            float skyScatter,
+            float shaftVisibility) {
     }
 }

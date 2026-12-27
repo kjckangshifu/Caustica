@@ -20,11 +20,24 @@
    $env:DLSS_SDK = "C:\path\to\dlss-sdk"
    ```
 
-3. Configure and build the native shim:
+   The NRD runtime (`NRD_SDK`) and Nsight Aftermath SDK (`AFTERMATH_SDK`) are
+   optional: when set, `bundleNrdNative` / `bundleAftermathNative` bundle the
+   DLLs into the jar; when unset the build still succeeds and the corresponding
+   runtime feature stays disabled.
+
+   NUMOS is vendored under `third_party/numos`. Its shaders must be compiled to
+   `third_party/numos/build/spirv` (see `third_party/numos/README.md`, Python
+   `tools/build_shaders.py`) and the NUMOS native shim must be built into
+   `build/native/numos_shim/release`; otherwise `bundleNumosAssets` warns and
+   the mod falls back to Caustica's analytic sky.
+
+3. Configure and build the native shims:
 
 ```powershell
 cmake -S native/ngx_shim -B build/cmake/ngx_shim/release -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake/ngx_shim/release --config Release
+cmake -S native/numos_shim -B build/cmake/numos_shim/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cmake/numos_shim/release --config Release
 ```
 
 4. Run the client:
@@ -48,13 +61,16 @@ libraries for the target platform: `nvngx_dlss.dll`, `nvngx_dlssd.dll`, and
 `nvngx_dlssg.dll` on Windows, or the corresponding
 `libnvidia-ngx-dlss*.so*` files on Linux. Caustica bundles all three for Ray
 Reconstruction, DLSS Super Resolution fallback, and Frame Generation.
-`VULKAN_SDK` must contain Vulkan headers.
+`VULKAN_SDK` must contain Vulkan headers. `NRD_SDK` and `AFTERMATH_SDK` are
+optional, like on Windows.
 
-Then configure and build the native shim:
+Then configure and build the native shims:
 
 ```bash
 cmake -S native/ngx_shim -B build/cmake/ngx_shim/release -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake/ngx_shim/release
+cmake -S native/numos_shim -B build/cmake/numos_shim/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cmake/numos_shim/release
 ```
 
 On NixOS, enter the development shell from `flake.nix` instead of setting up

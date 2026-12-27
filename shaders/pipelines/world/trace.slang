@@ -9,6 +9,9 @@ import bindings;
 
 public static const uint CULL_SECONDARY = 0x01u;
 public static const uint CULL_PRIMARY = 0x02u;
+// Terrain-only visibility for rain/snow sky exposure: terrain instances carry this bit, dynamic entities
+// and the first-person self do not, so a player/mob never carves a dry outline in wet ground or snow.
+public static const uint CULL_SKY = 0x04u;
 public static const uint TERRAIN_BUCKETS = 4u;
 public static const uint SBT_RADIANCE = 0u;
 public static const uint SBT_SHADOW = TERRAIN_BUCKETS;
@@ -107,6 +110,21 @@ public VisibilityResult visibility(float3 origin, float3 dir, float tmax) {
     TraceRay(topLevelAS,
             RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
             CULL_SECONDARY, SBT_SHADOW, SBT_STRIDE_BUCKET, MISS_GUIDE,
+            makeRay(origin, RAY_TMIN, dir, tmax), shadowPayload);
+    VisibilityResult result;
+    result.transmittance = shadowPayload.flags == 0u
+            ? unpackAlbedo(shadowPayload) : float3(0.0, 0.0, 0.0);
+    result.waterHitT = shadowPayload.hitT;
+    return result;
+}
+
+// Sky visibility ignoring entities: same shadow SBT and alpha/translucent handling as visibility(), but
+// only terrain instances can occlude (CULL_SKY), so wetness and snow never form player/mob silhouettes.
+public VisibilityResult skyVisibility(float3 origin, float3 dir, float tmax) {
+    Payload shadowPayload = makeShadowPayload();
+    TraceRay(topLevelAS,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
+            CULL_SKY, SBT_SHADOW, SBT_STRIDE_BUCKET, MISS_GUIDE,
             makeRay(origin, RAY_TMIN, dir, tmax), shadowPayload);
     VisibilityResult result;
     result.transmittance = shadowPayload.flags == 0u

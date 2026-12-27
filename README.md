@@ -1,140 +1,144 @@
 # Caustica
 
-Caustica is an experimental ray-traced renderer for Minecraft 26.4.1's Vulkan backend.
-It replaces the vanilla world view with hardware ray tracing and NVIDIA DLSS
-features while keeping Minecraft's familiar UI and gameplay intact.
+Caustica is an experimental ray-traced renderer for Minecraft 26.4.1's Vulkan
+backend. It replaces the vanilla world view with hardware path tracing and
+NVIDIA DLSS features while keeping Minecraft's familiar UI and gameplay
+intact.
+
+> **This is a feature fork.** It is based on
+> [ComfyFluffy/Caustica](https://github.com/ComfyFluffy/Caustica) (`main` at
+> `330acd2d`) and is maintained independently: it targets Minecraft `26.4.1`
+> and adds a large set of renderer features listed below. It is not a drop-in
+> replacement for the upstream mod, and changes are not upstreamed. Licensed
+> under the same LGPL-3.0-or-later; all credit for the original renderer
+> belongs to the upstream authors.
 
 Caustica is early software. Expect bugs, missing visual cases, and frequent
 changes while the renderer is being built.
 
-![Caustica ray-traced Minecraft scene](docs/gallery/2026-07-09_21.25.14.jpg)
+![Caustica ray-traced Minecraft scene](docs/gallery/2026-12-27_14.43.31.jpg)
 
-## Links
+## What this fork adds over upstream
 
-- [Discord](https://discord.gg/SeWCjyKu2)
-- [Modrinth](https://modrinth.com/mod/caustica)
-- [CurseForge](https://www.curseforge.com/minecraft/mc-mods/caustica/preview)
-- [Gallery](docs/gallery.md)
+- **Minecraft 26.4.1 support** (upstream targets `26.2`)
+- **NUMOS sky & volumetric clouds bridge**: the analytic sky is replaced by a
+  physically based sky with ray-marched volumetric clouds (optional vendored
+  dependency, see [Building](#building-from-source))
+- **Cloud shadows**: NUMOS cloud transmittance projected into a world-space
+  shadow map that darkens sun/moon light, particles, SSS and light shafts
+- **Weather system**: wet surfaces darken and gloss, rain pools into
+  reflective puddles, snow settles on upward faces, precipitation thickens fog
+  and overcasts clouds/sun, and storms strengthen foliage sway
+- **Foliage wind**: real vertex bending on the GPU-mirrored CPU field — whole
+  plants lean from their root, leaves rustle, nearby sections refit their BLAS
+  every frame
+- **Atmosphere rework**: analytic height fog with light shafts (god rays) and
+  local-light scattering from torches, lava and other emitters
+- **Photographic grade**: contrast, saturation, vignette and split toning
+  applied before the look transform
+- **LSS effects** (`VK_NV_ray_tracing_linear_swept_spheres`, RTX 50+):
+  hardware-intersected rain capsules and snow spheres, the fishing line, and
+  emissive flickering lightning bolts that light the scene — all with graceful
+  billboard fallback on unsupported GPUs
+- **Tabbed video settings**: Image / Atmosphere / Quality / Performance /
+  Display pages for every renderer option
+- **Full localization**: 11 languages for all renderer options
 
 ## Features
 
 - Vulkan hardware path-traced world rendering
-- DLSS Ray Reconstruction with selectable quality and render presets
-- DLSS Frame Generation support (experimental), including Dynamic Multi Frame Generation
-- DLSS Super Resolution fallback when Ray Reconstruction is unavailable or disabled
-- NVIDIA Reflex low-latency support
+- DLSS Ray Reconstruction support
+- DLSS Super Resolution after NRD denoising
+- DLSS Frame Generation support (experimental) with dynamic multi-frame
+  generation
+- NRD (REBLUR + SIGMA) denoising on the Super Resolution path
 - HDR output
-- Dynamic entity rendering in the ray-traced scene
+- Dynamic entity rendering in the ray-traced scene, with rigid-reuse BLAS
+  caching and per-vertex motion vectors
+- Block entities with change-detection rebuilds
+- Particles as ray-traced billboards plus the LSS effects above
+- RIS next-event estimation for block emitters (torches, lava, ...)
+- Block-breaking crack decals in the ray-traced world
 - LabPBR-style material support
 - OMM (Opacity Micro-Map) + SER (Shader Execution Reordering) optimizations
+- NVIDIA Aftermath GPU crash dumps
+- ACES 2.0 HDR/SDR output transforms
 
 ## Requirements
 
 - **Vulkan graphics backend enabled**
 - A GPU and driver with Vulkan ray tracing support
 - NVIDIA RTX GPU and supported driver for DLSS features
+- An RTX 50-series (Blackwell) GPU for the LSS effects; every other GPU falls
+  back to the billboard paths automatically
 - HDR-capable display and OS HDR mode for HDR output
-- On Linux, an HDR-capable Wayland compositor and a native Wayland session for HDR output
-- Install LabPBR resource pack like [SPBR](https://modrinth.com/resourcepack/spbr) for better visuals
+- On Linux, an HDR-capable Wayland compositor and a native Wayland session for
+  HDR output
+- Install a LabPBR resource pack like
+  [SPBR](https://modrinth.com/resourcepack/spbr) for better visuals
 
 ## Installation
 
-1. Install Fabric Loader for Minecraft `26.4.1`.
-2. Install Fabric API.
-3. Put the Caustica jar in your Minecraft `mods` folder.
-4. Launch the game with the Vulkan graphics backend.
-5. Open Video Settings to adjust Caustica's renderer options.
+1. Install Fabric Loader (with Fabric API) for Minecraft `26.4.1`.
+2. Put the Caustica jar in your Minecraft `mods` folder.
+3. Launch the game with the Vulkan graphics backend.
+4. Open Video Settings — Caustica's options are organized into the Image,
+   Atmosphere, Quality, Performance and Display tabs.
+
+## Building from source
+
+Requirements: JDK 25, the [Vulkan SDK](https://vulkan.lunarg.com/) (`slangc`
+and `spirv-val` must be resolvable — set `VULKAN_SDK`), and the NVIDIA SDK
+headers via environment variables:
+
+- `DLSS_SDK` — DLSS SDK (>= 310.x) for the NGX integration
+- `NRD_SDK` — NRD (>= 4.17) for the denoiser fallback path
+
+Then:
+
+```
+gradlew.bat build
+```
+
+The jar is written to `build/libs/`. DLSS/NGX runtime libraries are copied
+from the SDK at build time and are **not** part of the repository.
+
+### Optional: NUMOS sky & clouds
+
+The volumetric sky lives in a vendored dependency that is intentionally not
+part of this repository. To enable it:
+
+1. Clone [NUMOS](https://github.com/NVIDIA-RTX/NUMOS) (or the pinned fork
+   recorded in `THIRD_PARTY_NOTICES.md`) into `third_party/numos`.
+2. Build its SPIR-V passes and the `numos_shim` native library
+   (`native/numos_shim`).
+
+Without `third_party/numos` the build succeeds and simply leaves NUMOS
+unavailable at runtime; the analytic sky renders instead.
 
 ## Usage Notes
 
 - Caustica is client-side only.
-- DLSS Ray Reconstruction, DLSS Super Resolution, Frame Generation, and Reflex
-  require supported NVIDIA hardware and drivers. Frame Generation, Reflex, and
-  HDR controls are shown only when the current device or swapchain reports support.
-- Runtime options are in Video Settings in the Caustica / ray-tracing section.
-  Advanced settings are in `config/caustica.toml` in the game instance directory
-  and can also be overridden with `-Dcaustica.*` system properties.
-- **DLSS Quality** selects Ultra Performance, Performance, Balanced, Quality, or
-  DLAA. **DLSS-RR Preset** selects Default, Preset D, Preset E, or Preset F;
-  Default lets the DLSS runtime choose its own preset. While RR is active,
-  changing either setting rebuilds the Ray Reconstruction feature, so a brief
-  hitch is expected. **DLSS-SR Preset** selects Auto, Preset J, Preset K, Preset
-  L, or Preset M for the Super Resolution fallback; Auto lets the DLSS runtime
-  choose its per-mode preset (Presets K/L/M in DLSS 310.x), while J, K, L, and
-  M apply the chosen preset to every quality mode.
-- **DLSS Frame Generation** is experimental. When it is enabled, **Frame
-  Generation Multiplier** offers Dynamic MFG and the fixed 2x–6x choices supported
-  by the driver. Dynamic MFG aims at a target frame rate: **Dynamic MFG Target**
-  auto-follows the display refresh rate or uses the chosen FPS while V-Sync is off
-  (with V-Sync on the refresh rate is always used, matching Streamline's native
-  Dynamic MFG). Dynamic mode reserves the maximum multiplier up front, so its
-  adaptive multiplier changes only adjust the generated frame count per rendered
-  frame and never rebuild the swapchain or the DLSS-G feature. The multiplier and
-  target controls are disabled while Frame Generation is off (and the target is
-  greyed out for fixed multipliers); changing the multiplier through the menu
-  reconfigures the swapchain for the new image budget, so a brief hitch is expected.
-  The target can also be set with `dynamic-target-fps` under `[frame-generation]`
-  (0 = display refresh rate).
-- **Denoiser** selects how the path-traced image is denoised: **DLSS Ray
-  Reconstruction** (denoise and upscale in one NGX pass), **NVIDIA NRD** (REBLUR
-  diffuse + specular and SIGMA primary-sun/moon shadow denoising on the DLSS
-  Super Resolution path, with Ray Reconstruction off) or **Off** (no denoising;
-  the raw trace is upscaled). It can also be set
-  with `mode` under `[denoiser]` in `config/caustica.toml`
-  (0 = Ray Reconstruction, 1 = NRD, 2 = Off).
-- **DLSS-SR fallback:** when the denoiser is **NVIDIA NRD** or **Off**, or when
-  Ray Reconstruction fails, Caustica uses DLSS Super Resolution to upscale the
-  path-traced image. It uses the selected DLSS Quality mode and the DLSS-SR
-  Preset, not the DLSS-RR Preset. Changing the SR preset rebuilds the Super
-  Resolution feature. If DLSS-SR is also unavailable, tracing runs at display
-  resolution and the result is linearly upscaled. With **NVIDIA NRD**, the raw
-  diffuse/specular trace split is denoised by REBLUR at render resolution before
-  the SR upscale, and the primary sun/moon shadow is split out (unshadowed NEE
-  term + penumbra ray) and denoised by SIGMA, then multiplied back in the
-  composite; both require the bundled NRD runtime and fall back to the raw trace
-  if it cannot be loaded. The diffuse channel is demodulated by the primary
-  diffuse albedo before denoising and re-modulated afterwards, so REBLUR sees
-  irradiance instead of color and coplanar material boundaries keep their edges.
-  REBLUR tuning is available under `[nrd]` in `config/caustica.toml`
-  (`diffuse-prepass-blur-radius`, `specular-prepass-blur-radius`,
-  `max-blur-radius`, `max-accumulated-frames`); the defaults are tighter than
-  NRD's generic path-tracing preset because primary direct lighting here is
-  deterministic. Manual edits require a restart.
-- **Lite Candidate Blending** is an advanced DLSS-G option, off by default. Set
-  `lite-candidate-blending = true` under `[frame-generation]` in
-  `config/caustica.toml` to trade generated-frame quality for lower cost.
-  Manual configuration edits require a restart.
-- **NVIDIA Reflex**, **Reflex Low Latency Boost**, and **Reflex Frame Limit** are
-  available when the device supports Reflex. Reflex integration includes the
-  generated frames presented by DLSS Frame Generation.
-- With Frame Generation active, the F3 frame-rate line shows the real and
-  generated portions of the displayed frame rate, the MFG mode, and the active
-  DLSS, HDR, and Reflex features.
-- On Linux if Minecraft crashes on startup with stack overflow errors, try adding `-Xss2M` to the Java args to increase the stack size.
-- Use Java args to improve performance. Minecraft Launcher default:
-  `-XX:+UseCompactObjectHeaders -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:+UseZGC`
+- DLSS Ray Reconstruction and Frame Generation require supported NVIDIA
+  hardware and drivers.
+- On Linux if Minecraft crashes on startup with stack overflow errors, try
+  adding `-Xss2M` to the Java args.
+- Frame Generation is experimental and disabled by default.
 - HDR output requires an HDR swapchain and a correctly configured HDR display.
-- On Linux, run the game in a native Wayland session and select SDL's Wayland video driver when needed. X11/XWayland surfaces generally do not expose the required HDR10/PQ format.
-- **GPU crash dumps:** on a Vulkan device loss, Caustica writes Nsight Aftermath
-  dumps (`caustica-*.nv-gpudmp` plus a decoded `caustica-*.json` summary) to the
-  game directory; open the `.nv-gpudmp` in Nsight Graphics. This is controlled by
-  `diagnostics.gpu-crash-dumps` (default `true`). For deeper dumps (resource
-  tracking, automatic checkpoints, shader debug info, shader error reporting),
-  enable `diagnostics.heavy-crash-diagnostics`; it is much slower and meant only
-  for chasing a live crash. Setting `diagnostics.test-gpu-crash = true` makes
-  Caustica deliberately hang the GPU once shortly after a world loads to verify
-  the crash dump pipeline (the session will not survive; turn it back off after).
-- If Minecraft falls back to OpenGL after a crash, re-enable the Vulkan backend
-  before using Caustica again.
-- When ray tracing is enabled, Caustica uses the Vulkan presentation surface;
-  Minecraft's "Prefer DXGI Present" option is bypassed because HDR, Frame
-  Generation and Reflex are integrated with that presentation path.
+- When HDR is enabled on Linux, Caustica selects GLFW's native Wayland backend
+  automatically. X11/XWayland surfaces generally do not expose the required
+  HDR10/PQ format.
+- If Minecraft falls back to OpenGL after a crash, re-enable the Vulkan
+  backend before using Caustica again.
+- Weather and the LSS effects are configured in-game (Atmosphere tab) or via
+  the `config/caustica.toml` sections (`[weather]`, `[wind]`, `[lss]`,
+  `[atmosphere]`, `[numos]`, `[grade]`).
 
 ## Compatibility
 
-Caustica takes over the world renderer, so other mods that heavily modify world
-rendering, shader pipelines, post-processing, or the Vulkan backend may conflict.
-UI-only mods are more likely to work.
+Caustica takes over the world renderer, so other mods that heavily modify
+world rendering, shader pipelines, post-processing, or the Vulkan backend may
+conflict. UI-only mods are more likely to work.
 
 ## Status
 
@@ -148,12 +152,22 @@ Caustica's project-owned source code and documentation are licensed under the
 GNU Lesser General Public License v3.0 or later. See [LICENSE.md](LICENSE.md),
 [COPYING](COPYING), and [COPYING.LESSER](COPYING.LESSER).
 
-Release artifacts may bundle NVIDIA DLSS/NGX SDK components under NVIDIA's own
-license terms. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Release artifacts may bundle NVIDIA DLSS/NGX SDK components and NUMOS assets
+under their own license terms. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## TODO List
+## Credits
 
-- [ ] Nether/End sky, weather, volumetric fog/clouds
+- [ComfyFluffy/Caustica](https://github.com/ComfyFluffy/Caustica) — the
+  original renderer this fork builds on
+- [NVIDIA NUMOS](https://github.com/NVIDIA-RTX/NUMOS) — physical sky and
+  volumetric cloud renderer
+- NVIDIA DLSS (Ray Reconstruction, Super Resolution, Frame Generation), NRD,
+  Reflex and Aftermath
+
+## TODO
+
+- [ ] Nether/End sky and weather
+- [ ] Precipitation sky-occlusion (no rain indoors)
 - [ ] NRD + FSR for non-NVIDIA GPUs
-- [ ] LOD
 - [ ] ReSTIR

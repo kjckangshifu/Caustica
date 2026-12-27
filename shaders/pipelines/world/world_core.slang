@@ -37,6 +37,8 @@ public uint payloadMaterial() { return payload.flags & PAYLOAD_MATERIAL_MASK; }
 // travelling into the volume (vs. out of it) at this hit's face.
 public bool payloadDielectricEntering() { return (payload.flags & PAYLOAD_DIELECTRIC_ENTERING) != 0u; }
 public bool payloadEmitterInList() { return (payload.flags & PAYLOAD_EMITTER_IN_LIST) != 0u; }
+public bool payloadFoliage() { return (payload.flags & PAYLOAD_FOLIAGE) != 0u; }
+public bool payloadEntity() { return (payload.flags & PAYLOAD_ENTITY) != 0u; }
 // LINEAR roughness, i.e. GGX alpha directly — NOT perceptual roughness. This is the one convention used
 // end to end: LabPBR defines roughness = (1 - perceptualSmoothness)^2 and RtLabPbr.decode stores exactly
 // that, RtMaterials.Profile carries the same units, and DLSS-RR wants linear roughness in its guide. So
@@ -48,6 +50,29 @@ public float payloadEmission() { return unpackHalf2(payload.emissionSss).x; }
 public float payloadSss() { return unpackHalf2(payload.emissionSss).y; }
 public float payloadIor() { return unpackHalf2(payload.iorTransmission).x; }
 public float payloadTransmission() { return unpackHalf2(payload.iorTransmission).y; }
+
+// Sun/moon transmittance through NUMOS clouds at a rebased world position, from the 2D map the
+// NUMOS bridge projects before tracing. The map is centred on the previous frame's camera, so the
+// lookup adds camDelta; outside the map (or near its edge) it fades to 1 (unshadowed). cloudParams.z
+// scales how much of the NUMOS transmittance darkens the direct light (1 = fully cloud-shadowed).
+public float cloudShadowAt(float3 pos) {
+    // Local precipitation overcasts the sky even when the mapped cloud layer is thin or the cloud-shadow
+    // strength is low: direct sun/moon is attenuated before the cloud-map transmittance is applied.
+    float overcast = 1.0 - saturate(worldPush.weatherParams.z) * 0.55;
+    if (worldPush.cloudParams.x <= 0.5) {
+        return overcast;
+    }
+    float2 rel = pos.xz - worldPush.camOffset.xz + worldPush.camDelta.xz;
+    float2 uv = rel * worldPush.cloudParams.y + 0.5;
+    float2 edge = min(uv, 1.0 - uv);
+    float fade = saturate(min(edge.x, edge.y) * 20.0);
+    if (fade <= 0.0) {
+        return overcast;
+    }
+    float t = saturate(numosCloudShadow.SampleLevel(uv, 0.0).r);
+    float strength = saturate(worldPush.cloudParams.z);
+    return overcast * lerp(1.0, t, fade * strength);
+}
 
 public static const float PI = 3.14159265359;
 public static const float INV_PI = 0.31830988618;

@@ -11,6 +11,7 @@ import org.lwjgl.vulkan.VkAccelerationStructureBuildSizesInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureCreateInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureDeviceAddressInfoKHR;
 import org.lwjgl.vulkan.VkAccelerationStructureGeometryKHR;
+import org.lwjgl.vulkan.VkAccelerationStructureGeometryLinearSweptSpheresDataNV;
 import org.lwjgl.vulkan.VkAccelerationStructureInstanceKHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkCopyAccelerationStructureInfoKHR;
@@ -73,6 +74,9 @@ import static org.lwjgl.vulkan.KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRU
 import static org.lwjgl.vulkan.KHRSynchronization2.VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 import static org.lwjgl.vulkan.KHRSynchronization2.VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 import static org.lwjgl.vulkan.KHRSynchronization2.vkCmdPipelineBarrier2KHR;
+import static org.lwjgl.vulkan.NVRayTracingLinearSweptSpheres.VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV;
+import static org.lwjgl.vulkan.NVRayTracingLinearSweptSpheres.VK_RAY_TRACING_LSS_INDEXING_MODE_LIST_NV;
+import static org.lwjgl.vulkan.NVRayTracingLinearSweptSpheres.VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV;
 
 /**
  * A built acceleration structure (BLAS or TLAS) plus its backing buffer. Build with the static
@@ -280,17 +284,21 @@ public final class RtAccel {
         private final boolean entitySplit;
         private final int[] entityTris; // opaque/any-hit counts (null if !entitySplit)
         private final OpacityMicromap opacityMicromap; // optional, terrain cutout bucket only
+        // Linear-swept-spheres geometry (precipitation): one geometry of vertex-pair primitives. The
+        // radius buffer address rides the indexAddr field (LSS has no index data) and triangleCount is
+        // the LSS primitive count.
+        private final boolean lss;
 
         private PreparedBlas(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr,
                              int maxVertex, int triangleCount, boolean opaque, String label, boolean updatable, boolean update) {
             this(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex, triangleCount, opaque, label,
-                    updatable, update, false, null, false, null, null);
+                    updatable, update, false, null, false, null, null, false);
         }
 
         private PreparedBlas(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr,
                              int maxVertex, int triangleCount, boolean opaque, String label, boolean updatable, boolean update,
                              boolean terrainSplit, int[] terrainTris, boolean entitySplit, int[] entityTris,
-                             OpacityMicromap opacityMicromap) {
+                             OpacityMicromap opacityMicromap, boolean lss) {
             this.accel = accel;
             this.scratch = scratch;
             this.externalBacking = externalBacking;
@@ -307,17 +315,33 @@ public final class RtAccel {
             this.entitySplit = entitySplit;
             this.entityTris = entityTris;
             this.opacityMicromap = opacityMicromap;
+            this.lss = lss;
+        }
+
+        /** A single-geometry LSS BLAS: {@code primCount} vertex-pair primitives from fixed-address
+         *  vertex/radius buffers (the radius address reuses the {@code indexAddr} slot). */
+        static PreparedBlas lss(RtAccel accel, RtBuffer scratch, long vertexAddr, long radiusAddr,
+                                int primCount, String label, boolean updatable, boolean update) {
+            return new PreparedBlas(accel, scratch, null, vertexAddr, radiusAddr, primCount * 2 - 1,
+                    primCount, false, label, updatable, update, false, null, false, null, null, true);
         }
 
         /** A terrain section BLAS split into fixed per-bucket geometries in {@link RtAccel#TERRAIN_BUCKETS} order. */
         static PreparedBlas terrain(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr, int maxVertex,
                                     int[] terrainTris, OpacityMicromap opacityMicromap, String label) {
+            return terrain(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex, terrainTris,
+                    opacityMicromap, label, false, false);
+        }
+
+        static PreparedBlas terrain(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr, long indexAddr, int maxVertex,
+                                    int[] terrainTris, OpacityMicromap opacityMicromap, String label,
+                                    boolean updatable, boolean update) {
             int total = 0;
             for (int t : terrainTris) {
                 total += t;
             }
             return new PreparedBlas(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex,
-                    total, false, label, false, false, true, terrainTris, false, null, opacityMicromap);
+                    total, false, label, updatable, update, true, terrainTris, false, null, opacityMicromap, false);
         }
 
         static PreparedBlas entity(RtAccel accel, RtBuffer scratch, RtBuffer externalBacking, long vertexAddr,
@@ -326,7 +350,7 @@ public final class RtAccel {
             int total = 0;
             for (int t : entityTris) total += t;
             return new PreparedBlas(accel, scratch, externalBacking, vertexAddr, indexAddr, maxVertex,
-                    total, false, label, updatable, update, false, null, true, entityTris, null);
+                    total, false, label, updatable, update, false, null, true, entityTris, null, false);
         }
 
         public boolean requestsCompaction() {
@@ -365,6 +389,19 @@ public final class RtAccel {
      * at the frames-in-flight horizon, like the mesh buffers); the {@code op.accel} + {@code backing} persist.
      */
     public record UpdatableBuild(PreparedBlas op, RtAccel accel, RtBuffer backing, RtBuffer scratch, long updateScratchSize) {
+    }
+
+    /** An updatable wind-section terrain BLAS slot: initial BUILD op, persistent AS, build scratch to free
+     *  after the build, and the persistent update scratch used by later in-place UPDATE refits. */
+    public record UpdatableTerrainBuild(PreparedBlas op, RtAccel accel, RtBuffer buildScratch,
+                                        RtBuffer updateScratch, long updateScratchSize) {
+    }
+
+    /** An updatable single-geometry LSS BLAS slot (precipitation): initial BUILD op, persistent AS, and
+     *  both scratch buffers. Unlike the terrain slots the build scratch is also retained by the caller
+     *  (freed with the pool, not after the build) so the per-frame path never needs a completion wait. */
+    public record UpdatableLssBuild(PreparedBlas op, RtAccel accel, RtBuffer buildScratch,
+                                    RtBuffer updateScratch, long updateScratchSize) {
     }
 
     /**
@@ -414,7 +451,7 @@ public final class RtAccel {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             opacityMicromap = prepareOpacityMicromap(ctx, opacityMicromapInput, debugLabel);
             VkAccelerationStructureBuildSizesInfoKHR sizes = queryTerrainBlasSizes(vk, stack, positions, indices,
-                    vertexCount, bucketTris, opacityMicromap, compact);
+                    vertexCount, bucketTris, opacityMicromap, compact, false);
             backing = ctx.createAsyncBuffer(sizes.accelerationStructureSize(), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false,
                     debugLabel + " backing");
             scratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
@@ -442,6 +479,73 @@ public final class RtAccel {
             }
             throw t;
         }
+    }
+
+    /**
+     * Prepare an updatable, uncompacted terrain-split BLAS for a wind section slot: all wind triangles sit
+     * in the cutout geometry of the four-bucket layout (no opacity micromap). The returned build scratch
+     * is transient; {@code updateScratch} persists for per-frame in-place UPDATE refits.
+     */
+    public static UpdatableTerrainBuild prepareUpdatableTerrainBlas(RtContext ctx, RtBuffer positions,
+                                                                    int vertexCount, RtBuffer indices,
+                                                                    int[] bucketTris, String label) {
+        VkDevice vk = ctx.vk();
+        String debugLabel = labelOr(label, "updatable terrain BLAS");
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureBuildSizesInfoKHR sizes = queryTerrainBlasSizes(vk, stack, positions, indices,
+                    vertexCount, bucketTris, null, false, true);
+            long accelSize = sizes.accelerationStructureSize();
+            RtBuffer backing = ctx.createBuffer(accelSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                    false, debugLabel + " backing");
+            RtBuffer buildScratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
+            RtBuffer updateScratch = createScratchBuffer(ctx, sizes.updateScratchSize(), debugLabel + " update scratch");
+            RtAccel accel = createBlasOn(ctx, stack, backing, accelSize, true, debugLabel, null);
+            PreparedBlas op = PreparedBlas.terrain(accel, buildScratch, null, positions.deviceAddress,
+                    indices.deviceAddress, vertexCount - 1, bucketTris, null, debugLabel, true, false);
+            return new UpdatableTerrainBuild(op, accel, buildScratch, updateScratch, sizes.updateScratchSize());
+        }
+    }
+
+    /** Prepare an in-place UPDATE (refit) of an updatable terrain-split wind BLAS with new vertex data of
+     *  the same topology. {@code updateScratch} is the slot's persistent update scratch. */
+    public static PreparedBlas refitTerrainUpdate(RtAccel accel, RtBuffer updateScratch, long vertexAddr,
+                                                  long indexAddr, int vertexCount, int[] bucketTris, String label) {
+        return PreparedBlas.terrain(accel, updateScratch, null, vertexAddr, indexAddr, vertexCount - 1,
+                bucketTris, null, labelOr(label, "wind terrain BLAS refit"), true, true);
+    }
+
+    /**
+     * Prepare an updatable single-geometry LSS BLAS slot (precipitation): {@code primCount} vertex-pair
+     * primitives read from caller-owned vertex/radius buffers whose device addresses stay fixed. The
+     * initial BUILD is recorded from the returned op (reading whatever contents the buffers hold at
+     * execution time); every later frame refits in place with {@link #refitLssUpdate}. Topology (the
+     * primitive count) is fixed for the slot's lifetime; unused slots pass degenerate (both radii 0)
+     * primitives, which — unlike inactive (NaN) primitives — may freely transition on an UPDATE.
+     */
+    public static UpdatableLssBuild prepareUpdatableLssBlas(RtContext ctx, long vertexAddr, long radiusAddr,
+                                                            int primCount, String label) {
+        VkDevice vk = ctx.vk();
+        String debugLabel = labelOr(label, "updatable LSS BLAS");
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkAccelerationStructureBuildSizesInfoKHR sizes = queryLssBlasSizes(vk, stack, vertexAddr, radiusAddr,
+                    primCount, true);
+            RtBuffer backing = ctx.createBuffer(sizes.accelerationStructureSize(),
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, debugLabel + " backing");
+            RtBuffer buildScratch = createScratchBuffer(ctx, sizes.buildScratchSize(), debugLabel + " build scratch");
+            RtBuffer updateScratch = createScratchBuffer(ctx, sizes.updateScratchSize(), debugLabel + " update scratch");
+            RtAccel accel = createBlasOn(ctx, stack, backing, sizes.accelerationStructureSize(), true, debugLabel);
+            PreparedBlas op = PreparedBlas.lss(accel, buildScratch, vertexAddr, radiusAddr, primCount,
+                    debugLabel, true, false);
+            return new UpdatableLssBuild(op, accel, buildScratch, updateScratch, sizes.updateScratchSize());
+        }
+    }
+
+    /** Prepare an in-place UPDATE (refit) of an updatable LSS BLAS with new vertex/radius data of the SAME
+     *  primitive count. {@code updateScratch} is the slot's persistent update scratch. */
+    public static PreparedBlas refitLssUpdate(RtAccel accel, RtBuffer updateScratch, long vertexAddr,
+                                              long radiusAddr, int primCount, String label) {
+        return PreparedBlas.lss(accel, updateScratch, vertexAddr, radiusAddr, primCount,
+                labelOr(label, "LSS BLAS refit"), true, true);
     }
 
     /**
@@ -711,6 +815,20 @@ public final class RtAccel {
         return sizes;
     }
 
+    private static VkAccelerationStructureBuildSizesInfoKHR queryLssBlasSizes(VkDevice vk, MemoryStack stack,
+                                                                              long vertexAddr, long radiusAddr,
+                                                                              int primCount, boolean allowUpdate) {
+        VkAccelerationStructureGeometryKHR.Buffer geom = lssGeometry(stack, vertexAddr, radiusAddr, primCount);
+        VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
+        build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+                .flags(buildFlags(allowUpdate))
+                .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR).geometryCount(1).pGeometries(geom);
+        VkAccelerationStructureBuildSizesInfoKHR sizes = VkAccelerationStructureBuildSizesInfoKHR.calloc(stack).sType$Default();
+        vkGetAccelerationStructureBuildSizesKHR(vk, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                build.get(0), stack.ints(primCount), sizes);
+        return sizes;
+    }
+
     private static void requireEntityBuckets(int[] bucketTris) {
         if (bucketTris == null || bucketTris.length != ENTITY_BUCKETS) {
             throw new IllegalArgumentException("Expected " + ENTITY_BUCKETS + " entity bucket counts");
@@ -770,6 +888,34 @@ public final class RtAccel {
                 .maxVertex(vertexCount - 1).indexType(VK10.VK_INDEX_TYPE_UINT32);
         tri.vertexData().deviceAddress(vertexAddr);
         tri.indexData().deviceAddress(indexAddr);
+    }
+
+    /**
+     * One linear-swept-spheres geometry reading vertex pairs and radii straight from buffers (no index
+     * data, LIST indexing): primitive i is the vertex/radius pair (2i, 2i+1). LWJGL's
+     * {@code VkAccelerationStructureGeometryDataKHR} has no LSS accessor, so the
+     * {@code VkAccelerationStructureGeometryLinearSweptSpheresDataNV} struct rides the geometry pNext
+     * chain. CHAINED endcaps put sphere caps on both ends of each single-primitive chain: zero-length
+     * pairs (p0 == p1) then render as spheres; NONE would leave them with no intersectable surface.
+     */
+    private static VkAccelerationStructureGeometryKHR.Buffer lssGeometry(MemoryStack stack, long vertexAddr,
+                                                                         long radiusAddr, int primCount) {
+        VkAccelerationStructureGeometryLinearSweptSpheresDataNV lss =
+                VkAccelerationStructureGeometryLinearSweptSpheresDataNV.calloc(stack).sType$Default()
+                        .vertexFormat(VK10.VK_FORMAT_R32G32B32_SFLOAT).vertexStride(3L * Float.BYTES)
+                        .radiusFormat(VK10.VK_FORMAT_R32_SFLOAT).radiusStride(Float.BYTES)
+                        .indexType(VK_INDEX_TYPE_NONE_KHR).indexStride(0L)
+                        .indexingMode(VK_RAY_TRACING_LSS_INDEXING_MODE_LIST_NV)
+                        .endCapsMode(VK_RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV);
+        lss.vertexData().deviceAddress(vertexAddr);
+        lss.radiusData().deviceAddress(radiusAddr);
+        lss.indexData().deviceAddress(0L);
+        VkAccelerationStructureGeometryKHR.Buffer geom = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+        geom.get(0).sType$Default()
+                .pNext(lss.address())
+                .geometryType(VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV)
+                .flags(VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR);
+        return geom;
     }
 
     /** Fixed entity geometry order; empty buckets remain present so GeometryIndex/SBT routing is stable. */
@@ -886,12 +1032,13 @@ public final class RtAccel {
 
     private static VkAccelerationStructureBuildSizesInfoKHR queryTerrainBlasSizes(VkDevice vk, MemoryStack stack, RtBuffer positions,
                                                                                   RtBuffer indices, int vertexCount, int[] bucketTris,
-                                                                                  OpacityMicromap opacityMicromap, boolean compact) {
+                                                                                  OpacityMicromap opacityMicromap, boolean compact,
+                                                                                  boolean allowUpdate) {
         VkAccelerationStructureGeometryKHR.Buffer geom = terrainGeometries(stack, positions.deviceAddress, indices.deviceAddress,
                 vertexCount, bucketTris, opacityMicromap);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                .flags(buildFlags(false) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
+                .flags(buildFlags(allowUpdate) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
                 .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR).geometryCount(geom.capacity()).pGeometries(geom);
         java.nio.IntBuffer maxPrims = stack.mallocInt(geom.capacity());
         for (int tris : bucketTris) {
@@ -1145,6 +1292,10 @@ public final class RtAccel {
     }
 
     private static void recordBlasBuild(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, PreparedBlas b) {
+        if (b.lss) {
+            recordLssBlasBuild(ctx, cmd, stack, b);
+            return;
+        }
         if (b.terrainSplit) {
             recordTerrainBlasBuild(ctx, cmd, stack, b);
             return;
@@ -1163,6 +1314,27 @@ public final class RtAccel {
         if (b.update) {
             // In-place refit: the existing (off-queue) AS is both source and destination. The flags +
             // topology (primitiveCount/maxVertex) must match its original ALLOW_UPDATE build.
+            build.get(0).srcAccelerationStructure(b.accel.handle);
+        }
+        build.get(0).scratchData().deviceAddress(scratchAddress(ctx, b.scratch));
+        VkAccelerationStructureBuildRangeInfoKHR.Buffer range = VkAccelerationStructureBuildRangeInfoKHR.calloc(1, stack);
+        range.get(0).primitiveCount(b.triangleCount).primitiveOffset(0).firstVertex(0).transformOffset(0);
+        PointerBuffer ppRange = stack.mallocPointer(1).put(0, range.address());
+        vkCmdBuildAccelerationStructuresKHR(cmd, build, ppRange);
+    }
+
+    /** Record a single-geometry linear-swept-spheres BUILD, or the in-place UPDATE used to refit a
+     *  precipitation slot every frame. The flags/topology match the original ALLOW_UPDATE build. */
+    private static void recordLssBlasBuild(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, PreparedBlas b) {
+        VkAccelerationStructureGeometryKHR.Buffer geom = lssGeometry(stack, b.vertexAddr, b.indexAddr, b.triangleCount);
+        VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
+        build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+                .flags(buildFlags(b.updatable))
+                .mode(b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
+                .geometryCount(1).pGeometries(geom)
+                .dstAccelerationStructure(b.accel.handle);
+        if (b.update) {
+            // In-place refit: the existing (off-queue) AS is both source and destination.
             build.get(0).srcAccelerationStructure(b.accel.handle);
         }
         build.get(0).scratchData().deviceAddress(scratchAddress(ctx, b.scratch));
@@ -1193,14 +1365,14 @@ public final class RtAccel {
         vkCmdBuildAccelerationStructuresKHR(cmd, build, ppRanges);
     }
 
-    /** Record a terrain section's two-geometry (opaque + alpha) BUILD. Always a fresh BUILD — terrain
-     *  sections are never refit in place (re-extraction allocates a new BLAS), so no UPDATE branch. */
+    /** Record a terrain section's four-geometry BUILD, or the in-place UPDATE used to refit a wind
+     *  section's updatable BLAS. Main terrain sections are never refit; wind slots are never compacted. */
     private static void recordTerrainBlasBuild(RtContext ctx, VkCommandBuffer cmd, MemoryStack stack, PreparedBlas b) {
         boolean compact = b.requestsCompaction();
-        if (compact) {
+        if (!b.update && compact) {
             VK10.vkCmdResetQueryPool(cmd, b.accel.compactionQueryPool, 0, 1);
         }
-        if (b.opacityMicromap != null) {
+        if (!b.update && b.opacityMicromap != null) {
             recordMicromapBuild(cmd, stack, b.opacityMicromap);
             micromapBuildBarrier(cmd, stack);
         }
@@ -1208,15 +1380,19 @@ public final class RtAccel {
                 b.maxVertex + 1, b.terrainTris, b.opacityMicromap);
         VkAccelerationStructureBuildGeometryInfoKHR.Buffer build = VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
         build.sType$Default().type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                .flags(buildFlags(false) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
-                .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
+                .flags(buildFlags(b.updatable) | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0))
+                .mode(b.update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                        : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
                 .geometryCount(geom.capacity()).pGeometries(geom)
                 .dstAccelerationStructure(b.accel.handle);
+        if (b.update) {
+            build.get(0).srcAccelerationStructure(b.accel.handle);
+        }
         build.get(0).scratchData().deviceAddress(scratchAddress(ctx, b.scratch));
         VkAccelerationStructureBuildRangeInfoKHR.Buffer range = terrainBuildRanges(stack, b.terrainTris);
         PointerBuffer ppRange = stack.mallocPointer(1).put(0, range.address());
         vkCmdBuildAccelerationStructuresKHR(cmd, build, ppRange);
-        if (compact) {
+        if (!b.update && compact) {
             accelerationStructureBuildBarrier(cmd, stack);
             vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, stack.longs(b.accel.handle),
                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
