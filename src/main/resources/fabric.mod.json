@@ -7,9 +7,9 @@
 	"authors": [
 		"kjckangshifu"
 	],
-	"contributors": {
-		"ComfyFluffy": "Author of the original Caustica"
-	},
+	"contributors": [
+		"ComfyFluffy"
+	],
 	"license": "LGPL-3.0-or-later",
 	"environment": "client",
 	"entrypoints": {
